@@ -1,0 +1,6 @@
+{
+  "name": "image-viewer",
+  "version": "0.1.0",
+  "description": "Shows images in the conversation, side by side, under the call that showed them",
+  "types": "./types/index.d.ts"
+}
