@@ -13,7 +13,9 @@ shape when changed.
 covers. It is `docs/plans/{name}.md` until it cannot be read whole in one go,
 then a directory of that name: its decisions and parameters move to
 `decisions.md` first, then each phase to `phase-{number}-{title}.md`, and the
-rest stays in `README.md`, whose Status table links to each phase's file.
+rest stays in `README.md`, whose Status table links to each phase's file. Its
+Ran, Read and Sources go to `evidence.md`, opened only for the entries a phase
+cites.
 
 **The opening tells no history.** Progress is the Status table's, and what
 changed on the way sits under the decision or the phase it changed.
