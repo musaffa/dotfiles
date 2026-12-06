@@ -59,6 +59,28 @@ require('lazy').setup {
         require('alpha').setup(require('alpha.themes.startify').config)
       end,
     },
+    {
+      'folke/snacks.nvim',
+      priority = 1000,
+      lazy = false,
+      opts = {
+        image = { enabled = true },
+      },
+      config = function(_, opts)
+        require('snacks').setup(opts)
+
+        -- Snacks hides an image whenever no window in the tab shows its
+        -- buffer, and only images inline in a document are ever shown again.
+        -- Hide just those, so an image file comes back when its buffer does.
+        local Placement = require 'snacks.image.placement'
+        local snacks_hide = Placement.hide
+        function Placement:hide()
+          if self.opts.inline then
+            snacks_hide(self)
+          end
+        end
+      end,
+    },
 
     -- syntax
     {
