@@ -1,7 +1,7 @@
 maximize = true
 
 font-family = JetBrainsMono Nerd Font Mono
-font-size = 14
+font-size = 11
 
 scrollback-limit-lines = 10000
 
@@ -32,3 +32,8 @@ palette = 15=#fdf6e3
 bell-features = system
 
 shell-integration-features = ssh-env
+
+# Settings that differ between machines, such as the font size, go in
+# local.ghostty beside this file, which git ignores. Ghostty reads it after
+# the whole of this file, so it wins over anything set here.
+config-file = ?local.ghostty
