@@ -30,3 +30,5 @@ palette = 14=#93a1a1
 palette = 15=#fdf6e3
 
 bell-features = system
+
+shell-integration-features = ssh-env
