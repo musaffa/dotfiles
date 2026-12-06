@@ -15,6 +15,7 @@
     ]
   },
   "enableArtifact": false,
+  "disableAgentView": true,
   "statusLine": {
     "type": "command",
     "command": "bash \"$HOME/.claude/statusline-command.sh\"",
