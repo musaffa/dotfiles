@@ -45,14 +45,14 @@ export const register: Register = on => {
       name: 'show',
       title: 'Show images',
       description:
-        "Shows images to the user in the conversation, drawn under this call's row, side by " +
-        'side with their labels. Every image another tool returns, such as a screenshot you ' +
-        "Read, is already drawn under that tool's row, so never call this just to show one " +
-        'again. Call it for an image no tool has returned, and whenever you offer the user ' +
-        'versions of a design to choose between: show every version in one call, each ' +
-        'labelled the way your question names it, before you ask which one. Takes PNG, JPEG, ' +
-        'WebP, GIF or SVG files and draws them at their own size; render an HTML design to a ' +
-        'PNG screenshot first.',
+        'Shows images to the user in the conversation, side by side with their labels. Images ' +
+        'other tools return, such as a screenshot you Read, are already shown, so never call ' +
+        'this just to show one again. Call it for an image no tool has returned, and before ' +
+        'asking the user to choose between versions of a design: show every version in one ' +
+        'call, each labelled the way your question names it. Takes PNG, JPEG, WebP, GIF or SVG ' +
+        'files; render HTML to a PNG screenshot first. Images are drawn a pixel to about a ' +
+        'pixel, so take every screenshot, whether you show it or Read it, at a device scale ' +
+        'factor of 1.',
       inputSchema: {
         type: 'object',
         properties: {
