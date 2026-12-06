@@ -15,9 +15,13 @@ const PNG_3000_BY_100 =
 // 200 columns to draw in, once a result's indent is taken.
 const VIEWPORT = { columns: 206, rows: 50 }
 
-function readImage(base64: string) {
-  return { type: 'image', file: { base64, type: 'image/png', originalSize: 1 } } as const
+// A Read's copy of a file, made for the model unless `originalSize` is the
+// copy's own.
+function readImage(base64: string, originalSize = 1) {
+  return { type: 'image', file: { base64, type: 'image/png', originalSize } } as const
 }
+
+const NO_VIPS = { exitCode: 127, stdout: '', stderr: 'vipsthumbnail: not found', isStdoutTruncated: false, isStderrTruncated: false }
 
 function readResult(toolUseId: string, base64: string) {
   return { tool_use_id: toolUseId, tool: 'Read', output: readImage(base64), isErrored: false }
@@ -129,6 +133,79 @@ test('draws a file as it was read, at its own size, over the copy Read shrank fo
 
   expect((await ui.find({ type: 'Image' }))?.props).toMatchObject({ columns: 120, rows: 4 })
   await ui.unmount()
+})
+
+test('draws a file Read kept whole from that copy, whatever the file holds since', async ($, on) => {
+  // Read the file whole at 600 by 40; it has since become 1200 by 80, as any
+  // copy taken of it now would be.
+  const files = new Map<string, string>()
+  on('tool.call', { tool: 'Read' }, () => ({ result: readImage(PNG_600_BY_40, atob(PNG_600_BY_40).length) }))
+  on('process.run', (_, e) => {
+    files.set((e.argv[e.argv.indexOf('-o') + 1] ?? '').replace(/\[.*\]$/, ''), PNG_1200_BY_80)
+
+    return { value: { exitCode: 0, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+  })
+  on('fs.read', () => ({ value: { base64: PNG_1200_BY_80 } }))
+  on('fs.write', (_, e) => {
+    files.set(e.path, PNG_1200_BY_80)
+
+    return { value: undefined }
+  })
+  on('fs.exists', (_, e) => ({ value: files.has(e.path) }))
+
+  await $.tool.call({ tool: 'Read', tool_use_id: 'toolu_kept_whole', file_path: '/shots/page.png' })
+  const ui = await $.ui.mount({
+    plugin: PLUGIN,
+    surface: 'terminal',
+    component: 'ToolResult',
+    props: readResult('toolu_kept_whole', PNG_600_BY_40),
+    viewport: VIEWPORT,
+  })
+
+  expect((await ui.find({ type: 'Image' }))?.props).toMatchObject({ columns: 60, rows: 2 })
+  await ui.unmount()
+})
+
+test('shows a PNG as the file holds it, with nothing to convert it', async ($, on) => {
+  on('fs.read', () => ({ value: { base64: PNG_600_BY_40 } }))
+  on('process.run', () => ({ value: NO_VIPS }))
+
+  const answer = await $.tool.call({
+    tool: SHOW_TOOL,
+    tool_use_id: 'toolu_show_png',
+    images: [{ path: '/shots/a.png', label: 'A' }],
+  })
+
+  expect(answer.isError).toBeFalsy()
+  expect(answer.result).toEqual([
+    { type: 'text', text: 'A' },
+    { type: 'image', data: PNG_600_BY_40, mimeType: 'image/png' },
+  ])
+})
+
+test('refuses an image it cannot convert to a PNG, naming the file and why', async ($, on) => {
+  on('fs.read', () => ({ value: { base64: btoa('GIF89a') } }))
+  on('process.run', () => ({ value: NO_VIPS }))
+
+  const answer = await $.tool.call({
+    tool: SHOW_TOOL,
+    tool_use_id: 'toolu_show_gif',
+    images: [{ path: '/shots/a.gif' }],
+  })
+
+  expect(answer).toMatchObject({ isError: true, text: "Can't show /shots/a.gif: vipsthumbnail: not found" })
+})
+
+test('tells the model which images it showed by their labels alone', async ($, on) => {
+  on('fs.read', () => ({ value: { base64: PNG_600_BY_40 } }))
+
+  const answer = await $.tool.call({
+    tool: SHOW_TOOL,
+    tool_use_id: 'toolu_show_labels',
+    images: [{ path: '/shots/a.png', label: 'A' }, { path: '/shots/b.png' }],
+  })
+
+  expect(answer.content).toEqual([{ type: 'text', text: 'Showed the user A, b.png.' }])
 })
 
 test('leaves a result as it is where the surface draws pictures itself', async ($, on) => {
