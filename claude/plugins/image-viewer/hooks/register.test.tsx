@@ -1,4 +1,4 @@
-import { expect, test } from 'claude-code/testing'
+import { expect, test, type TestBody } from 'claude-code/testing'
 
 const PLUGIN = 'image-viewer'
 const SHOW_TOOL = 'mcp__image-viewer__show'
@@ -11,6 +11,8 @@ const PNG_1200_BY_80 =
   'iVBORw0KGgoAAAANSUhEUgAABLAAAABQAQMAAAAz5B4dAAAAA1BMVEUzZpk7I4HSAAAAIklEQVRo3u3BAQ0AAADCoPdPbQ8HFAAAAAAAAAAAAAAA/BkvMAABciZBxQAAAABJRU5ErkJggg=='
 const PNG_3000_BY_100 =
   'iVBORw0KGgoAAAANSUhEUgAAC7gAAABkAQMAAAAsIO+UAAAAA1BMVEUzZpk7I4HSAAAAO0lEQVR42u3BAQ0AAADCoPdPbQ43oAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAHg2kuAAAeXzCuQAAAAASUVORK5CYII='
+const PNG_4200_BY_10 =
+  'iVBORw0KGgoAAAANSUhEUgAAEGgAAAAKAQMAAADMGE14AAAAA1BMVEUzZpk7I4HSAAAAHElEQVR42u3BMQEAAADCoPVPbQo/oAAAAAAA/gYUjAABXicxsgAAAABJRU5ErkJggg=='
 
 // 200 columns to draw in, once a result's indent is taken.
 const VIEWPORT = { columns: 206, rows: 50 }
@@ -22,6 +24,27 @@ function readImage(base64: string, originalSize = 1) {
 }
 
 const NO_VIPS = { exitCode: 127, stdout: '', stderr: 'vipsthumbnail: not found', isStdoutTruncated: false, isStderrTruncated: false }
+
+// What a row holds in place of what it kept no room for, where a script made
+// the call: a Read's bytes, and a show call's whole result.
+const READ_BYTES_MOVED = '[113180 base64 chars — image bytes moved to the REPL result, subject to its per-result image cap]'
+const RESULT_NOT_KEPT = '[Result not kept here: it is over the 100,000 characters kept for one call.]'
+
+// A disk the plugin writes to and reads back from.
+function stubDisk(on: Parameters<TestBody>[1], fileOnDisk: string) {
+  const files = new Map<string, string>()
+  on('fs.write', (_, e) => {
+    files.set(e.path, e.base64 ?? e.text)
+
+    return { value: undefined }
+  })
+  on('fs.exists', (_, e) => ({ value: files.has(e.path) }))
+  on('fs.read', (_, e) => {
+    const held = files.get(e.path) ?? fileOnDisk
+
+    return { value: e.as === 'bytes' ? { base64: held } : held }
+  })
+}
 
 function readResult(toolUseId: string, base64: string) {
   return { tool_use_id: toolUseId, tool: 'Read', output: readImage(base64), isErrored: false }
@@ -158,7 +181,12 @@ test('draws a file Read kept whole from that copy, whatever the file holds since
     plugin: PLUGIN,
     surface: 'terminal',
     component: 'ToolResult',
-    props: readResult('toolu_kept_whole', PNG_600_BY_40),
+    props: {
+      tool_use_id: 'toolu_kept_whole',
+      tool: 'Read',
+      output: readImage(PNG_600_BY_40, atob(PNG_600_BY_40).length),
+      isErrored: false,
+    },
     viewport: VIEWPORT,
   })
 
@@ -224,4 +252,114 @@ test('leaves a result as it is where the surface draws pictures itself', async (
     expect(await ui.find({ type: 'Image' })).toBeUndefined()
     await ui.unmount()
   }
+})
+
+test("draws a picture whose bytes a script's Read kept out of its row, from the file as it was read", async ($, on) => {
+  stubDisk(on, PNG_600_BY_40)
+  on('tool.call', { tool: 'Read' }, () => ({ result: readImage(PNG_600_BY_40, atob(PNG_600_BY_40).length) }))
+
+  await $.tool.call({ tool: 'Read', tool_use_id: 'toolu_script_read', file_path: '/shots/page.png' })
+  const ui = await $.ui.mount({
+    plugin: PLUGIN,
+    surface: 'terminal',
+    component: 'ToolResult',
+    props: {
+      tool_use_id: 'toolu_script_read',
+      tool: 'Read',
+      output: readImage(READ_BYTES_MOVED, atob(PNG_600_BY_40).length),
+      isErrored: false,
+    },
+    viewport: VIEWPORT,
+  })
+
+  expect((await ui.find({ type: 'Image' }))?.props).toMatchObject({ columns: 60, rows: 2 })
+  await ui.unmount()
+})
+
+test("draws a group's other pictures where one has neither its bytes nor a copy", async ($, on) => {
+  on('fs.exists', () => ({ value: false }))
+  const calls = [readImage(READ_BYTES_MOVED, 84885), readImage(PNG_600_BY_40)].map((output, index) => ({
+    tool_use_id: `toolu_group_gone_${index}`,
+    tool: 'Read',
+    input: { file_path: `/shots/${index}.png` },
+    isRunning: false,
+    isErrored: false,
+    isInterrupted: false,
+    output,
+  }))
+
+  const ui = await $.ui.mount({
+    plugin: PLUGIN,
+    surface: 'terminal',
+    component: 'ToolGroup',
+    props: { calls, isActive: false, isExpanded: false },
+    viewport: VIEWPORT,
+  })
+
+  expect((await ui.findAll({ type: 'Image' })).map(image => image.props.columns)).toEqual([60])
+  await ui.unmount()
+})
+
+test("draws a show call's pictures from its own copies where Claude Code kept no result", async ($, on) => {
+  stubDisk(on, PNG_600_BY_40)
+
+  await $.tool.call({
+    tool: SHOW_TOOL,
+    tool_use_id: 'toolu_show_kept',
+    images: [{ path: '/shots/a.png', label: 'A' }, { path: '/shots/b.png', label: 'B' }],
+  })
+  const ui = await $.ui.mount({
+    plugin: PLUGIN,
+    surface: 'terminal',
+    component: 'ToolResult',
+    props: { tool_use_id: 'toolu_show_kept', tool: SHOW_TOOL, output: RESULT_NOT_KEPT, isErrored: false },
+    viewport: VIEWPORT,
+  })
+
+  expect((await ui.findAll({ type: 'Image' })).map(image => image.props.columns)).toEqual([60, 60])
+  for (const label of ['A', 'B']) {
+    expect(await ui.find({ type: 'Text', text: label })).toBeDefined()
+  }
+  await ui.unmount()
+})
+
+test('shrinks a picture whose side is longer than Claude Code draws, and draws it', async ($, on) => {
+  const sizesAsked: string[] = []
+  const files = new Map<string, string>()
+  on('fs.write', (_, e) => {
+    files.set(e.path, e.base64 ?? e.text)
+
+    return { value: undefined }
+  })
+  on('fs.read', (_, e) => ({ value: { base64: files.get(e.path) ?? '' } }))
+  on('fs.remove', (_, e) => {
+    files.delete(e.path)
+
+    return { value: undefined }
+  })
+  on('process.run', (_, e) => {
+    sizesAsked.push(e.argv[e.argv.indexOf('--size') + 1] ?? '')
+    files.set((e.argv[e.argv.indexOf('-o') + 1] ?? '').replace(/\[.*\]$/, ''), PNG_3000_BY_100)
+
+    return { value: { exitCode: 0, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+  })
+
+  const ui = await $.ui.mount({
+    plugin: PLUGIN,
+    surface: 'terminal',
+    component: 'ToolResult',
+    props: {
+      tool_use_id: 'toolu_too_long',
+      tool: SHOW_TOOL,
+      output: [{ type: 'image', data: PNG_4200_BY_10, mimeType: 'image/png' }],
+      isErrored: false,
+    },
+    viewport: VIEWPORT,
+  })
+
+  expect(sizesAsked).toHaveLength(1)
+  const [width = 0, height = 0] = (sizesAsked[0] ?? '').split(/[x>]/).map(Number)
+  expect(Math.max(width, height)).toBeLessThanOrEqual(4096)
+  expect(await ui.find({ type: 'Image' })).toBeDefined()
+  await ui.unmount()
 })

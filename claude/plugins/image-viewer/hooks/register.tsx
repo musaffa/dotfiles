@@ -7,6 +7,10 @@ const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
 // the pictures of one drawing share that budget, and only one over its share
 // is shrunk.
 const MAX_PNG_BYTES_PER_DRAWING = 2 * 1024 * 1024 - 64 * 1024
+
+// Nor does it draw a picture with a side longer than this, such as three
+// desktop screenshots side by side.
+const MAX_IMAGE_SIDE_PIXELS = 4096
 const SHRINK_ATTEMPTS = 6
 
 // A PNG's bytes grow about as its pixels do, so a picture scaled by the square
@@ -136,6 +140,7 @@ export const register: Register = on => {
     )
 
     const blocks: McpContentBlock[] = []
+    const shown: Picture[] = []
     for (const [index, outcome] of outcomes.entries()) {
       const image = e.images[index]!
       if (outcome.status === 'rejected') {
@@ -146,6 +151,13 @@ export const register: Register = on => {
         { type: 'text', text: labelOf(image) },
         { type: 'image', data: outcome.value.pngBase64, mimeType: 'image/png' },
       )
+      shown.push({ ...outcome.value, caption: labelOf(image) })
+    }
+
+    try {
+      await keepShownPictures($, e.tool_use_id, shown)
+    } catch {
+      // Drawn from the result instead, where Claude Code keeps it.
     }
 
     return {
@@ -154,13 +166,12 @@ export const register: Register = on => {
     }
   })
 
-  // What Read hands the model is the file itself where it holds as many bytes
-  // as the file; otherwise it is a copy shrunk or converted for the model, and
-  // the file is kept as it was read, since it may change after the read.
+  // The file is kept as it was read, since it may change after the read: what
+  // Read hands the model may be a copy shrunk or converted for it, and the row
+  // of a call a script made keeps none of its bytes.
   on('tool.call', { tool: 'Read' }, async ($, e, next) => {
     const answer = await next(e)
-    const image = readImageIn(answer.result)
-    if (image && image.originalSize !== decodedByteLength(image.base64)) {
+    if (readImageIn(answer.result)) {
       try {
         await keepAsRead($, e.file_path, snapshotPath(e.tool_use_id))
       } catch {
@@ -273,13 +284,20 @@ async function findPictures($: EngineInterface, call: Call): Promise<Picture[]> 
     const image = readImageIn(call.output)
     if (!image) return []
 
+    // The file whole in the result is what was read; the copy was taken a
+    // moment after.
+    const bytes = isBase64(image.base64) ? image.base64 : undefined
+    const isWhole = bytes !== undefined && image.originalSize === decodedByteLength(bytes)
     const snapshot = snapshotPath(call.id)
-    if (await $.fs.exists(snapshot)) return [await readPicture($, snapshot)]
+    if (!isWhole && (await $.fs.exists(snapshot))) return [await readPicture($, snapshot)]
+    if (bytes === undefined) return []
 
-    return [await pictureFromBytes($, image.base64, `${call.id}-read`)]
+    return [await pictureFromBytes($, bytes, `${call.id}-read`)]
   }
 
-  if (!Array.isArray(call.output)) return []
+  if (!Array.isArray(call.output)) {
+    return call.tool === SHOW_TOOL ? await keptShownPictures($, call.id) : []
+  }
 
   const pictures: Picture[] = []
   let label: string | undefined
@@ -330,7 +348,7 @@ async function pictureFromBytes($: EngineInterface, base64: string, scratchName:
 
 async function withinBudget($: EngineInterface, pictures: Picture[], drawingId: string) {
   const totalBytes = pictures.reduce((sum, picture) => sum + decodedByteLength(picture.pngBase64), 0)
-  if (totalBytes <= MAX_PNG_BYTES_PER_DRAWING) return pictures
+  if (totalBytes <= MAX_PNG_BYTES_PER_DRAWING && pictures.every(hasSidesAnImageTakes)) return pictures
 
   // A group grows as calls join it: pictures fitted while it held fewer are
   // fitted again.
@@ -342,7 +360,7 @@ async function withinBudget($: EngineInterface, pictures: Picture[], drawingId: 
   for (const [index, picture] of pictures.entries()) {
     const share = Math.floor(remainingBytes / (pictures.length - index))
     const fitting =
-      decodedByteLength(picture.pngBase64) <= share
+      decodedByteLength(picture.pngBase64) <= share && hasSidesAnImageTakes(picture)
         ? picture
         : await shrunk($, picture, share, `${drawingId}-${index}`)
     fitted.push(fitting)
@@ -406,7 +424,10 @@ async function toPicture(
 }
 
 function sizeWithin({ bytes, pixelWidth, pixelHeight }: PngSize & { bytes: number }, maxBytes: number) {
-  const scale = Math.sqrt(maxBytes / bytes) * FIT_MARGIN
+  const scale = Math.min(
+    Math.sqrt(maxBytes / bytes) * FIT_MARGIN,
+    MAX_IMAGE_SIDE_PIXELS / Math.max(pixelWidth, pixelHeight),
+  )
 
   return `${Math.max(1, Math.floor(pixelWidth * scale))}x${Math.max(1, Math.floor(pixelHeight * scale))}>`
 }
@@ -445,6 +466,42 @@ function snapshotPath(toolUseId: string) {
   return `/tmp/image-viewer-read-${toolUseId}.png`
 }
 
+// Claude Code keeps no large result of a call a script makes, so a show call
+// keeps its pictures where its row finds them by the call's id. The captions
+// go last: a row that finds them finds every picture.
+async function keepShownPictures($: EngineInterface, toolUseId: string, pictures: Picture[]) {
+  await Promise.all(
+    pictures.map((picture, index) =>
+      $.fs.write(shownPicturePath(toolUseId, index), { base64: picture.pngBase64 }),
+    ),
+  )
+  await $.fs.write(shownCaptionsPath(toolUseId), JSON.stringify(pictures.map(picture => picture.caption ?? '')))
+}
+
+async function keptShownPictures($: EngineInterface, toolUseId: string) {
+  const captionsPath = shownCaptionsPath(toolUseId)
+  if (!(await $.fs.exists(captionsPath))) return []
+
+  const captions = JSON.parse(await $.fs.read(captionsPath)) as string[]
+
+  return Promise.all(
+    captions.map((caption, index) => readPicture($, shownPicturePath(toolUseId, index), caption)),
+  )
+}
+
+function shownPicturePath(toolUseId: string, index: number) {
+  return `/tmp/image-viewer-show-${toolUseId}-${index}.png`
+}
+
+function shownCaptionsPath(toolUseId: string) {
+  return `/tmp/image-viewer-show-${toolUseId}.json`
+}
+
+// A result keeps a note in brackets where it holds no bytes.
+function isBase64(text: string) {
+  return /^[A-Za-z0-9+/]+={0,2}$/.test(text)
+}
+
 function pngSize(base64: string): PngSize | undefined {
   const header = Uint8Array.from(atob(base64.slice(0, 32)), char => char.charCodeAt(0))
   if (header.length < 24 || PNG_SIGNATURE.some((byte, index) => header[index] !== byte)) {
@@ -454,6 +511,10 @@ function pngSize(base64: string): PngSize | undefined {
   const view = new DataView(header.buffer)
 
   return { pixelWidth: view.getUint32(16), pixelHeight: view.getUint32(20) }
+}
+
+function hasSidesAnImageTakes({ pixelWidth, pixelHeight }: PngSize) {
+  return Math.max(pixelWidth, pixelHeight) <= MAX_IMAGE_SIDE_PIXELS
 }
 
 function cellsFor(picture: Picture, maxColumns: number) {
