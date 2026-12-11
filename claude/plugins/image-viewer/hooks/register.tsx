@@ -159,6 +159,7 @@ export const register: Register = on => {
     } catch {
       // Drawn from the result instead, where Claude Code keeps it.
     }
+    if (await reachesOtherDevices($)) await sendToOtherDevices($, e.images)
 
     return {
       result: blocks,
@@ -177,6 +178,7 @@ export const register: Register = on => {
       } catch {
         // Drawn from the copy Read kept instead.
       }
+      if (await reachesOtherDevices($)) await sendToOtherDevices($, [{ path: e.file_path }])
     }
 
     return answer
@@ -460,6 +462,33 @@ async function readPicture($: EngineInterface, path: string, caption?: string): 
   if (!size) throw new Error(`${path} holds no PNG`)
 
   return { caption, pngBase64: base64, ...size }
+}
+
+// The terminal is the one place these pictures are drawn. A session the person
+// can follow from another device (a phone, or the desktop or web app) has
+// SendUserFile, and each picture drawn here is sent with it, under its label,
+// whether or not that device is open.
+async function reachesOtherDevices($: EngineInterface) {
+  return (
+    (await $.tool.list()).some(tool => tool.name === 'SendUserFile') &&
+    (await $.session.surfaces()).includes('terminal')
+  )
+}
+
+async function sendToOtherDevices($: EngineInterface, images: { path: string; label?: string }[]) {
+  for (const image of images) {
+    try {
+      await $.tool.call({
+        tool: 'SendUserFile',
+        files: [image.path],
+        ...(image.label ? { caption: image.label } : {}),
+        status: 'normal',
+        display: 'render',
+      })
+    } catch {
+      // The call that drew it stands whether or not the picture reaches them.
+    }
+  }
 }
 
 function snapshotPath(toolUseId: string) {
