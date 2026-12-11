@@ -30,8 +30,6 @@ const NO_VIPS = { exitCode: 127, stdout: '', stderr: 'vipsthumbnail: not found',
 const READ_BYTES_MOVED = '[113180 base64 chars — image bytes moved to the REPL result, subject to its per-result image cap]'
 const RESULT_NOT_KEPT = '[Result not kept here: it is over the 100,000 characters kept for one call.]'
 
-const SEND_USER_FILE = { name: 'SendUserFile', description: 'Send files to the user.', mcp: false }
-
 // A disk the plugin writes to and reads back from.
 function stubDisk(on: Parameters<TestBody>[1], fileOnDisk: string) {
   const files = new Map<string, string>()
@@ -58,6 +56,15 @@ function recordSends(on: Parameters<TestBody>[1]) {
   })
 
   return sent
+}
+
+// A session no other device follows, drawn in a terminal: it has no
+// SendUserFile, and refuses each picture sent with it.
+function withoutOtherDevices(on: Parameters<TestBody>[1]) {
+  on('session.surfaces', () => ({ value: ['terminal'] }))
+  on('tool.call', { tool: 'SendUserFile' }, () => {
+    throw new Error('No such tool available: SendUserFile')
+  })
 }
 
 function readResult(toolUseId: string, base64: string) {
@@ -147,7 +154,6 @@ test('scales a picture wider than the terminal down to its width', async ($, on)
 })
 
 test('draws a file as it was read, at its own size, over the copy Read shrank for the model', async ($, on) => {
-  on('tool.list', () => ({ value: [] }))
   // The file on disk is 1200 by 80; Read keeps a copy half that.
   const files = new Map<string, string>()
   on('tool.call', { tool: 'Read' }, () => ({ result: readImage(PNG_600_BY_40) }))
@@ -174,7 +180,6 @@ test('draws a file as it was read, at its own size, over the copy Read shrank fo
 })
 
 test('draws a file Read kept whole from that copy, whatever the file holds since', async ($, on) => {
-  on('tool.list', () => ({ value: [] }))
   // Read the file whole at 600 by 40; it has since become 1200 by 80, as any
   // copy taken of it now would be.
   const files = new Map<string, string>()
@@ -211,7 +216,7 @@ test('draws a file Read kept whole from that copy, whatever the file holds since
 })
 
 test('shows a PNG as the file holds it, with nothing to convert it', async ($, on) => {
-  on('tool.list', () => ({ value: [] }))
+  withoutOtherDevices(on)
   on('fs.read', () => ({ value: { base64: PNG_600_BY_40 } }))
   on('process.run', () => ({ value: NO_VIPS }))
 
@@ -242,7 +247,7 @@ test('refuses an image it cannot convert to a PNG, naming the file and why', asy
 })
 
 test('tells the model which images it showed by their labels alone', async ($, on) => {
-  on('tool.list', () => ({ value: [] }))
+  withoutOtherDevices(on)
   on('fs.read', () => ({ value: { base64: PNG_600_BY_40 } }))
 
   const answer = await $.tool.call({
@@ -273,7 +278,6 @@ test('leaves a result as it is where the surface draws pictures itself', async (
 })
 
 test("draws a picture whose bytes a script's Read kept out of its row, from the file as it was read", async ($, on) => {
-  on('tool.list', () => ({ value: [] }))
   stubDisk(on, PNG_600_BY_40)
   on('tool.call', { tool: 'Read' }, () => ({ result: readImage(PNG_600_BY_40, atob(PNG_600_BY_40).length) }))
 
@@ -320,7 +324,7 @@ test("draws a group's other pictures where one has neither its bytes nor a copy"
 })
 
 test("draws a show call's pictures from its own copies where Claude Code kept no result", async ($, on) => {
-  on('tool.list', () => ({ value: [] }))
+  withoutOtherDevices(on)
   stubDisk(on, PNG_600_BY_40)
 
   await $.tool.call({
@@ -387,7 +391,9 @@ test('shrinks a picture whose side is longer than Claude Code draws, and draws i
 test("sends a session's other devices each picture, a show call's under its label", async ($, on) => {
   const sent = recordSends(on)
   stubDisk(on, PNG_600_BY_40)
-  on('tool.list', () => ({ value: [SEND_USER_FILE] }))
+  // The model's list, which leaves SendUserFile out where the model reaches
+  // its tools through a script.
+  on('tool.list', () => ({ value: [] }))
   on('session.surfaces', () => ({ value: ['terminal'] }))
   on('tool.call', { tool: 'Read' }, () => ({ result: readImage(PNG_600_BY_40) }))
 
@@ -405,23 +411,18 @@ test("sends a session's other devices each picture, a show call's under its labe
   ])
 })
 
-test('sends nothing where no other device can follow the session', async ($, on) => {
-  const sent = recordSends(on)
+test('answers a show call where no other device can follow the session', async ($, on) => {
   stubDisk(on, PNG_600_BY_40)
-  on('tool.list', () => ({ value: [] }))
-  on('session.surfaces', () => ({ value: ['terminal'] }))
-  on('tool.call', { tool: 'Read' }, () => ({ result: readImage(PNG_600_BY_40) }))
+  withoutOtherDevices(on)
 
-  await $.tool.call({ tool: 'Read', tool_use_id: 'toolu_no_remote_read', file_path: '/shots/page.png' })
-  await $.tool.call({ tool: SHOW_TOOL, tool_use_id: 'toolu_no_remote_show', images: [{ path: '/shots/a.png' }] })
+  const answer = await $.tool.call({ tool: SHOW_TOOL, tool_use_id: 'toolu_no_remote_show', images: [{ path: '/shots/a.png', label: 'A' }] })
 
-  expect(sent).toEqual([])
+  expect(JSON.stringify(answer)).toContain('A')
 })
 
 test('sends nothing where no terminal draws the pictures', async ($, on) => {
   const sent = recordSends(on)
   stubDisk(on, PNG_600_BY_40)
-  on('tool.list', () => ({ value: [SEND_USER_FILE] }))
   on('session.surfaces', () => ({ value: ['desktop'] }))
   on('tool.call', { tool: 'Read' }, () => ({ result: readImage(PNG_600_BY_40) }))
 
