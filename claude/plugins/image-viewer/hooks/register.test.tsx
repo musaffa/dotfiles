@@ -46,25 +46,9 @@ function stubDisk(on: Parameters<TestBody>[1], fileOnDisk: string) {
   })
 }
 
-// What the plugin sends with SendUserFile, as the tool is handed it.
-function recordSends(on: Parameters<TestBody>[1]) {
-  const sent: { files: string[]; caption?: string; display?: string }[] = []
-  on('tool.call', { tool: 'SendUserFile' }, (_, e) => {
-    sent.push({ files: e.files, caption: e.caption, display: e.display })
-
-    return { result: 'sent' }
-  })
-
-  return sent
-}
-
-// A session no other device follows, drawn in a terminal: it has no
-// SendUserFile, and refuses each picture sent with it.
-function withoutOtherDevices(on: Parameters<TestBody>[1]) {
-  on('session.surfaces', () => ({ value: ['terminal'] }))
-  on('tool.call', { tool: 'SendUserFile' }, () => {
-    throw new Error('No such tool available: SendUserFile')
-  })
+// What a send answers: each file it delivered, and whether that file is an image.
+function sentFiles(paths: string[], isImage = true) {
+  return { attachments: paths.map(path => ({ path, size: 1, isImage })) }
 }
 
 function readResult(toolUseId: string, base64: string) {
@@ -216,7 +200,6 @@ test('draws a file Read kept whole from that copy, whatever the file holds since
 })
 
 test('shows a PNG as the file holds it, with nothing to convert it', async ($, on) => {
-  withoutOtherDevices(on)
   on('fs.read', () => ({ value: { base64: PNG_600_BY_40 } }))
   on('process.run', () => ({ value: NO_VIPS }))
 
@@ -247,7 +230,6 @@ test('refuses an image it cannot convert to a PNG, naming the file and why', asy
 })
 
 test('tells the model which images it showed by their labels alone', async ($, on) => {
-  withoutOtherDevices(on)
   on('fs.read', () => ({ value: { base64: PNG_600_BY_40 } }))
 
   const answer = await $.tool.call({
@@ -324,7 +306,6 @@ test("draws a group's other pictures where one has neither its bytes nor a copy"
 })
 
 test("draws a show call's pictures from its own copies where Claude Code kept no result", async ($, on) => {
-  withoutOtherDevices(on)
   stubDisk(on, PNG_600_BY_40)
 
   await $.tool.call({
@@ -388,46 +369,108 @@ test('shrinks a picture whose side is longer than Claude Code draws, and draws i
   await ui.unmount()
 })
 
-test("sends a session's other devices each picture, a show call's under its label", async ($, on) => {
-  const sent = recordSends(on)
-  stubDisk(on, PNG_600_BY_40)
-  // The model's list, which leaves SendUserFile out where the model reaches
-  // its tools through a script.
-  on('tool.list', () => ({ value: [] }))
-  on('session.surfaces', () => ({ value: ['terminal'] }))
-  on('tool.call', { tool: 'Read' }, () => ({ result: readImage(PNG_600_BY_40) }))
+test("tells the model to send the user's pictures with SendUserFile where a terminal draws them", async ($, on) => {
+  // The engine's own sections, beneath the plugin's.
+  on('prompt.compose', () => ({ sections: [{ id: 'intro', text: 'You are Claude Code.', scope: 'shared' }] }))
+  const composeFor = (surfaces: ('terminal' | 'desktop')[]) =>
+    $.prompt.compose({ model: 'claude', promptModel: 'claude', surfaces, tools: [], outputStyle: null, traits: [] })
 
-  await $.tool.call({ tool: 'Read', tool_use_id: 'toolu_remote_read', file_path: '/shots/page.png' })
-  await $.tool.call({
-    tool: SHOW_TOOL,
-    tool_use_id: 'toolu_remote_show',
-    images: [{ path: '/shots/a.png', label: 'A' }, { path: '/shots/b.png' }],
+  const inTerminal = await composeFor(['terminal'])
+  const rule = inTerminal.sections.find(section => section.id === 'image-viewer:send-pictures')
+  expect(rule?.text).toContain('SendUserFile')
+
+  const inDesktop = await composeFor(['desktop'])
+  expect(inDesktop.sections.map(section => section.id)).not.toContain('image-viewer:send-pictures')
+})
+
+test('draws the pictures a send delivers under its row, each as it was sent', async ($, on) => {
+  // The file is 600 by 40 when sent, and 1200 by 80 by the time its row is drawn.
+  let fileOnDisk = PNG_600_BY_40
+  const files = new Map<string, string>()
+  on('fs.write', (_, e) => {
+    files.set(e.path, e.base64 ?? e.text)
+
+    return { value: undefined }
+  })
+  on('fs.exists', (_, e) => ({ value: files.has(e.path) }))
+  on('fs.read', (_, e) => {
+    const held = files.get(e.path) ?? fileOnDisk
+
+    return { value: e.as === 'bytes' ? { base64: held } : held }
+  })
+  on('tool.call', { tool: 'SendUserFile' }, () => ({ result: sentFiles(['/shots/page.png']) }))
+
+  await $.tool.call({ tool: 'SendUserFile', tool_use_id: 'toolu_send', files: ['/shots/page.png'], status: 'normal' })
+  fileOnDisk = PNG_1200_BY_80
+  const ui = await $.ui.mount({
+    plugin: PLUGIN,
+    surface: 'terminal',
+    component: 'ToolResult',
+    props: { tool_use_id: 'toolu_send', tool: 'SendUserFile', output: sentFiles(['/shots/page.png']), isErrored: false },
+    viewport: VIEWPORT,
   })
 
-  expect(sent).toEqual([
-    { files: ['/shots/page.png'], caption: undefined, display: 'render' },
-    { files: ['/shots/a.png'], caption: 'A', display: 'render' },
-    { files: ['/shots/b.png'], caption: undefined, display: 'render' },
-  ])
+  expect(await ui.keepsBeneath()).toBe(true)
+  expect((await ui.find({ type: 'Image' }))?.props).toMatchObject({ columns: 60, rows: 2 })
+  await ui.unmount()
 })
 
-test('answers a show call where no other device can follow the session', async ($, on) => {
+test("labels a sent picture with the send's caption, and each of several with its file's name", async ($, on) => {
   stubDisk(on, PNG_600_BY_40)
-  withoutOtherDevices(on)
+  on('tool.call', { tool: 'SendUserFile' }, (_, e) => ({ result: sentFiles(e.files) }))
 
-  const answer = await $.tool.call({ tool: SHOW_TOOL, tool_use_id: 'toolu_no_remote_show', images: [{ path: '/shots/a.png', label: 'A' }] })
+  async function mountSend(send: { tool_use_id: string; files: string[]; caption?: string }) {
+    await $.tool.call({ tool: 'SendUserFile', status: 'normal', ...send })
 
-  expect(JSON.stringify(answer)).toContain('A')
+    return $.ui.mount({
+      plugin: PLUGIN,
+      surface: 'terminal',
+      component: 'ToolResult',
+      props: { tool_use_id: send.tool_use_id, tool: 'SendUserFile', output: sentFiles(send.files), isErrored: false },
+      viewport: VIEWPORT,
+    })
+  }
+
+  const captioned = await mountSend({ tool_use_id: 'toolu_send_captioned', files: ['/shots/a.png'], caption: 'Version A' })
+  expect(await captioned.find({ type: 'Text', text: 'Version A' })).toBeDefined()
+  await captioned.unmount()
+
+  const uncaptioned = await mountSend({ tool_use_id: 'toolu_send_uncaptioned', files: ['/shots/b.png'] })
+  expect(await uncaptioned.find({ type: 'Text', text: 'b.png' })).toBeDefined()
+  await uncaptioned.unmount()
+
+  const several = await mountSend({
+    tool_use_id: 'toolu_send_several',
+    files: ['/shots/c.png', '/shots/d.png'],
+    caption: 'Versions C and D',
+  })
+  for (const name of ['c.png', 'd.png']) {
+    expect(await several.find({ type: 'Text', text: name })).toBeDefined()
+  }
+  expect(await several.find({ type: 'Text', text: 'Versions C and D' })).toBeUndefined()
+  await several.unmount()
 })
 
-test('sends nothing where no terminal draws the pictures', async ($, on) => {
-  const sent = recordSends(on)
+test("draws no picture of a file a send didn't deliver as an image", async ($, on) => {
+  // Any file on this disk reads as a picture, so only the send's own word keeps this one out.
   stubDisk(on, PNG_600_BY_40)
-  on('session.surfaces', () => ({ value: ['desktop'] }))
-  on('tool.call', { tool: 'Read' }, () => ({ result: readImage(PNG_600_BY_40) }))
+  on('tool.call', { tool: 'SendUserFile' }, () => ({ result: sentFiles(['/shots/report.pdf'], false) }))
 
-  await $.tool.call({ tool: 'Read', tool_use_id: 'toolu_no_terminal_read', file_path: '/shots/page.png' })
-  await $.tool.call({ tool: SHOW_TOOL, tool_use_id: 'toolu_no_terminal_show', images: [{ path: '/shots/a.png' }] })
+  await $.tool.call({ tool: 'SendUserFile', tool_use_id: 'toolu_send_pdf', files: ['/shots/report.pdf'], status: 'normal' })
+  const ui = await $.ui.mount({
+    plugin: PLUGIN,
+    surface: 'terminal',
+    component: 'ToolResult',
+    props: {
+      tool_use_id: 'toolu_send_pdf',
+      tool: 'SendUserFile',
+      output: sentFiles(['/shots/report.pdf'], false),
+      isErrored: false,
+    },
+    viewport: VIEWPORT,
+  })
 
-  expect(sent).toEqual([])
+  expect(await ui.keepsBeneath()).toBe(true)
+  expect(await ui.find({ type: 'Image' })).toBeUndefined()
+  await ui.unmount()
 })

@@ -1,6 +1,27 @@
 import type { EngineInterface, McpContentBlock, Register, RenderInput } from 'claude-code'
 
 const SHOW_TOOL = 'mcp__image-viewer__show'
+
+// A person following the session from another device, such as their phone,
+// sees only what the conversation holds, and a plugin's own tool call is never
+// written into it, so the pictures drawn here stay in the terminal. The model
+// is told to send the pictures the person should see with SendUserFile, whose
+// rows this viewer draws as well.
+const SEND_PICTURES_SECTION = {
+  id: 'image-viewer:send-pictures',
+  text:
+    '# Pictures for the user\n\n' +
+    'Where SendUserFile is available, the user can follow this session from another device, ' +
+    'such as their phone, which shows only what is sent to it: a picture drawn in the ' +
+    "terminal by a Read or by the image viewer's show tool never reaches it. Send every " +
+    'picture you want the user to see with SendUserFile instead; the image viewer draws ' +
+    "a send's pictures in the terminal too, under the send's caption, or each under its " +
+    "file's name where one send holds several. For a choice between versions of a design, " +
+    'send each version on its own, captioned the way your question names it. A send from ' +
+    'a script reaches the other device only once that script ends, so never ask about its ' +
+    'pictures from the script that sent them.',
+  scope: 'session',
+} as const
 const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
 
 // Claude Code refuses to draw a tree whose pictures add up to over 2 MiB, so
@@ -90,14 +111,15 @@ export const register: Register = on => {
       name: 'show',
       title: 'Show images',
       description:
-        'Shows images to the user in the conversation, side by side with their labels. Images ' +
-        'other tools return, such as a screenshot you Read, are already shown, so never call ' +
-        'this just to show one again. Call it for an image no tool has returned, and before ' +
-        'asking the user to choose between versions of a design: show every version in one ' +
-        'call, each labelled the way your question names it. Takes PNG, JPEG, WebP, GIF or SVG ' +
-        'files; render HTML to a PNG screenshot first. Images are drawn a pixel to about a ' +
-        'pixel, so take every screenshot, whether you show it or Read it, at a device scale ' +
-        'factor of 1.',
+        'Shows images to the user in the terminal alone, side by side with their labels; where ' +
+        'SendUserFile is available, send the pictures the user should see with it instead. ' +
+        'Images other tools return, such as a screenshot you Read, are already shown in the ' +
+        'terminal, so never call this just to show one again. Call it for an image no tool has ' +
+        'returned, and before asking the user to choose between versions of a design: show ' +
+        'every version in one call, each labelled the way your question names it. Takes PNG, ' +
+        'JPEG, WebP, GIF or SVG files; render HTML to a PNG screenshot first. Images are drawn ' +
+        'a pixel to about a pixel, so take every screenshot, whether you show it, send it or ' +
+        'Read it, at a device scale factor of 1.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -132,6 +154,13 @@ export const register: Register = on => {
     return next(e)
   })
 
+  on('prompt.compose', async ($, e, next) => {
+    const composed = await next(e)
+    if (!e.surfaces.includes('terminal')) return composed
+
+    return { ...composed, sections: [...composed.sections, SEND_PICTURES_SECTION] }
+  })
+
   on('tool.run', { tool: SHOW_TOOL }, async ($, e) => {
     const outcomes = await Promise.allSettled(
       e.images.map((image, index) =>
@@ -159,7 +188,6 @@ export const register: Register = on => {
     } catch {
       // Drawn from the result instead, where Claude Code keeps it.
     }
-    await sendToOtherDevices($, e.images)
 
     return {
       result: blocks,
@@ -178,7 +206,30 @@ export const register: Register = on => {
       } catch {
         // Drawn from the copy Read kept instead.
       }
-      await sendToOtherDevices($, [{ path: e.file_path }])
+    }
+
+    return answer
+  })
+
+  // A send's result holds only the paths it read, and a file may change or go
+  // once sent, so each picture is kept as it was sent. One caption can't tell
+  // several pictures apart: each of several takes its file's name, as one sent
+  // without a caption does.
+  on('tool.call', { tool: 'SendUserFile' }, async ($, e, next) => {
+    const answer = await next(e)
+    const paths = sentImagePathsIn(answer.result)
+    if (paths.length === 0) return answer
+
+    try {
+      const pictures = await Promise.all(
+        paths.map(async (path, index) => ({
+          ...(await pictureOfFile($, path, Number.POSITIVE_INFINITY, `/tmp/image-viewer-${e.tool_use_id}-${index}.png`)),
+          caption: paths.length === 1 && e.caption ? e.caption : fileName(path),
+        })),
+      )
+      await keepShownPictures($, e.tool_use_id, pictures)
+    } catch {
+      // The send stands; its row draws no picture.
     }
 
     return answer
@@ -297,6 +348,8 @@ async function findPictures($: EngineInterface, call: Call): Promise<Picture[]> 
     return [await pictureFromBytes($, bytes, `${call.id}-read`)]
   }
 
+  if (call.tool === 'SendUserFile') return keptShownPictures($, call.id)
+
   if (!Array.isArray(call.output)) {
     return call.tool === SHOW_TOOL ? await keptShownPictures($, call.id) : []
   }
@@ -326,6 +379,15 @@ function readImageIn(output: unknown) {
     base64: file.base64,
     originalSize: typeof file.originalSize === 'number' ? file.originalSize : undefined,
   }
+}
+
+function sentImagePathsIn(output: unknown) {
+  const attachments = (output as { attachments?: unknown } | null | undefined)?.attachments
+  if (!Array.isArray(attachments)) return []
+
+  return attachments.flatMap((attachment: { path?: unknown; isImage?: unknown } | null) =>
+    attachment?.isImage === true && typeof attachment.path === 'string' ? [attachment.path] : [],
+  )
 }
 
 function captionOfRead(input: unknown) {
@@ -464,37 +526,14 @@ async function readPicture($: EngineInterface, path: string, caption?: string): 
   return { caption, pngBase64: base64, ...size }
 }
 
-// The terminal is the one place these pictures are drawn. A session the person
-// can follow from another device (a phone, or the desktop or web app) has
-// SendUserFile, and each picture drawn here is sent with it, under its label,
-// whether or not that device is open. The tool is called by name rather than
-// looked for in the model's list of tools, which leaves it out where the model
-// reaches its tools through a script; a session without it refuses the call.
-async function sendToOtherDevices($: EngineInterface, images: { path: string; label?: string }[]) {
-  if (!(await $.session.surfaces()).includes('terminal')) return
-
-  for (const image of images) {
-    try {
-      await $.tool.call({
-        tool: 'SendUserFile',
-        files: [image.path],
-        ...(image.label ? { caption: image.label } : {}),
-        status: 'normal',
-        display: 'render',
-      })
-    } catch {
-      // The call that drew it stands whether or not the picture reaches them.
-    }
-  }
-}
-
 function snapshotPath(toolUseId: string) {
   return `/tmp/image-viewer-read-${toolUseId}.png`
 }
 
-// Claude Code keeps no large result of a call a script makes, so a show call
-// keeps its pictures where its row finds them by the call's id. The captions
-// go last: a row that finds them finds every picture.
+// A call's pictures, kept where its row finds them by the call's id: Claude
+// Code keeps no large result of a call a script makes, and a send's result
+// holds no picture at all. The captions go last: a row that finds them finds
+// every picture.
 async function keepShownPictures($: EngineInterface, toolUseId: string, pictures: Picture[]) {
   await Promise.all(
     pictures.map((picture, index) =>
