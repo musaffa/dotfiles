@@ -2,6 +2,9 @@ import type { EngineInterface, McpContentBlock, Register, RenderInput } from 'cl
 
 const SHOW_TOOL = 'mcp__image-viewer__show'
 const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
+// A PNG's signature, then its first chunk's length and type and the width and
+// height that chunk opens with.
+const PNG_HEADER_BYTES = 24
 
 // Claude Code refuses to draw a tree whose pictures add up to over 2 MiB, so
 // the pictures of one drawing share that budget, and only one over its share
@@ -18,9 +21,11 @@ const SHRINK_ATTEMPTS = 6
 // it lands within the budget in one encode, as a rule.
 const FIT_MARGIN = 0.9
 
-// vipsthumbnail always takes a size to fit within; no picture reaches this one,
-// so it converts without shrinking.
-const OWN_SIZE = '100000x100000>'
+// vipsthumbnail's PNG compression levels. Level 0 is faster than 1 but stores
+// the pixels uncompressed, and a pass that measures a picture needs a size near
+// what level 9 would make of it, to aim the next pass at.
+const FASTEST_PNG_COMPRESSION = 1
+const SMALLEST_PNG_COMPRESSION = 9
 
 // The terminal's cell size can't be measured from here. These draw a picture
 // near its own size, a pixel to about a pixel, and keep its shape, since an
@@ -39,7 +44,7 @@ const MIN_CAPTION_COLUMNS = 24
 // The pictures each call's result carries, once found, so that a redraw reads
 // no file again, and those fitted to a drawing's budget. Each cache lets go of
 // the pictures drawn longest ago once the base64 it holds passes this.
-const MAX_CACHED_BASE64_LENGTH = 32 * 1024 * 1024
+const MAX_CACHED_BASE64_LENGTH = 16 * 1024 * 1024
 
 type PngSize = { pixelWidth: number; pixelHeight: number }
 
@@ -93,7 +98,8 @@ export const register: Register = on => {
         'Shows images to the user in the terminal alone, side by side with their labels; where ' +
         'SendUserFile is available, send the pictures the user should see with it instead. ' +
         'Images other tools return, such as a screenshot you Read, are already shown in the ' +
-        'terminal, so never call this just to show one again. Call it for an image no tool has ' +
+        'terminal, so never call this just to show one again. Never Read an image only for the ' +
+        'user to see it: a Read puts it in your context. Call it for an image no tool has ' +
         'returned, and before asking the user to choose between versions of a design: show ' +
         'every version in one call, each labelled the way your question names it. Takes PNG, ' +
         'JPEG, WebP, GIF or SVG files; render HTML to a PNG screenshot first. Images are drawn ' +
@@ -134,14 +140,17 @@ export const register: Register = on => {
   })
 
   on('tool.run', { tool: SHOW_TOOL }, async ($, e) => {
+    const share = shareOfDrawing(e.images.length)
     const outcomes = await Promise.allSettled(
-      e.images.map((image, index) =>
-        pictureOfFile($, image.path, MAX_PNG_BYTES_PER_DRAWING, `/tmp/image-viewer-${e.tool_use_id}-${index}.png`),
-      ),
+      e.images.map(async (image, index) => {
+        const kept = shownPicturePath(e.tool_use_id, index)
+        await copyFitted($, image.path, kept, share)
+
+        return readPicture($, kept)
+      }),
     )
 
     const blocks: McpContentBlock[] = []
-    const shown: Picture[] = []
     for (const [index, outcome] of outcomes.entries()) {
       const image = e.images[index]!
       if (outcome.status === 'rejected') {
@@ -152,11 +161,10 @@ export const register: Register = on => {
         { type: 'text', text: labelOf(image) },
         { type: 'image', data: outcome.value.pngBase64, mimeType: 'image/png' },
       )
-      shown.push({ ...outcome.value, caption: labelOf(image) })
     }
 
     try {
-      await keepShownPictures($, e.tool_use_id, shown)
+      await keepShownCaptions($, e.tool_use_id, e.images.map(labelOf))
     } catch {
       // Drawn from the result instead, where Claude Code keeps it.
     }
@@ -174,7 +182,7 @@ export const register: Register = on => {
     const answer = await next(e)
     if (readImageIn(answer.result)) {
       try {
-        await keepAsRead($, e.file_path, snapshotPath(e.tool_use_id))
+        await copyFitted($, e.file_path, snapshotPath(e.tool_use_id), MAX_PNG_BYTES_PER_DRAWING)
       } catch {
         // Drawn from the copy Read kept instead.
       }
@@ -193,13 +201,13 @@ export const register: Register = on => {
     if (paths.length === 0) return answer
 
     try {
-      const pictures = await Promise.all(
-        paths.map(async (path, index) => ({
-          ...(await pictureOfFile($, path, Number.POSITIVE_INFINITY, `/tmp/image-viewer-${e.tool_use_id}-${index}.png`)),
-          caption: paths.length === 1 && e.caption ? e.caption : fileName(path),
-        })),
+      const share = shareOfDrawing(paths.length)
+      await Promise.all(paths.map((path, index) => copyFitted($, path, shownPicturePath(e.tool_use_id, index), share)))
+      await keepShownCaptions(
+        $,
+        e.tool_use_id,
+        paths.map(path => (paths.length === 1 && e.caption ? e.caption : fileName(path))),
       )
-      await keepShownPictures($, e.tool_use_id, pictures)
     } catch {
       // The send stands; its row draws no picture.
     }
@@ -368,15 +376,20 @@ function captionOfRead(input: unknown) {
   return typeof path === 'string' ? fileName(path) : undefined
 }
 
-// A PNG as it is; any other format converted to one, at its own size.
+// A PNG as it is; any other format converted to one a drawing takes.
 async function pictureFromBytes($: EngineInterface, base64: string, scratchName: string, caption?: string) {
   const size = pngSize(base64)
   if (size) return { caption, pngBase64: base64, ...size }
 
   const inputPath = `/tmp/image-viewer-${scratchName}.in`
+  const outputPath = `/tmp/image-viewer-${scratchName}.png`
   await $.fs.write(inputPath, { base64 })
   try {
-    return await toPicture($, inputPath, Number.POSITIVE_INFINITY, `/tmp/image-viewer-${scratchName}.png`, caption)
+    await copyFitted($, inputPath, outputPath, MAX_PNG_BYTES_PER_DRAWING)
+    const picture = await readPicture($, outputPath, caption)
+    await $.fs.remove(outputPath)
+
+    return picture
   } finally {
     await $.fs.remove(inputPath)
   }
@@ -410,53 +423,68 @@ async function withinBudget($: EngineInterface, pictures: Picture[], drawingId: 
 
 async function shrunk($: EngineInterface, picture: Picture, maxBytes: number, scratchName: string) {
   const inputPath = `/tmp/image-viewer-${scratchName}-full.png`
+  const outputPath = `/tmp/image-viewer-${scratchName}-fit.png`
   await $.fs.write(inputPath, { base64: picture.pngBase64 })
   try {
-    return await toPicture($, inputPath, maxBytes, `/tmp/image-viewer-${scratchName}-fit.png`, picture.caption, {
-      bytes: decodedByteLength(picture.pngBase64),
-      pixelWidth: picture.pixelWidth,
-      pixelHeight: picture.pixelHeight,
-    })
+    await copyFitted($, inputPath, outputPath, maxBytes)
+    const fitted = await readPicture($, outputPath, picture.caption)
+    await $.fs.remove(outputPath)
+
+    return fitted
   } finally {
     await $.fs.remove(inputPath)
   }
 }
 
-// A PNG within `maxBytes` as it is; any other file converted, and shrunk only
-// as far as `maxBytes` forces.
-async function pictureOfFile($: EngineInterface, path: string, maxBytes: number, scratchPath: string) {
-  const { base64 } = await $.fs.read(path, { as: 'bytes' })
-  const size = pngSize(base64)
-  const bytes = decodedByteLength(base64)
-  if (size && bytes <= maxBytes) return { pngBase64: base64, ...size }
-
-  return toPicture($, path, maxBytes, scratchPath, undefined, size && { bytes, ...size })
+// The pictures of one call are drawn together, so each is kept within an even
+// share of what a drawing holds, and its row draws them as they were kept.
+function shareOfDrawing(pictureCount: number) {
+  return Math.floor(MAX_PNG_BYTES_PER_DRAWING / pictureCount)
 }
 
-// Converted to PNG at its own size, or where it is a PNG known to be over
-// `maxBytes`, straight at the size it should fit at; and shrunk again while it
-// is still over.
-async function toPicture(
-  $: EngineInterface,
-  path: string,
-  maxBytes: number,
-  scratchPath: string,
-  caption?: string,
-  knownPng?: PngSize & { bytes: number },
-) {
-  let size = knownPng ? sizeWithin(knownPng, maxBytes) : OWN_SIZE
+// `to` made a PNG of `from` that a drawing takes within `maxBytes`: a PNG that
+// fits is copied as it is, anything else converted, straight to the size it
+// should fit at where its size is known, and shrunk again while it is over.
+async function copyFitted($: EngineInterface, from: string, to: string, maxBytes: number) {
+  const png = await pngSizeOfFile($, from)
+  const known = png && { ...png, bytes: (await $.fs.stat(from)).size }
+  if (known && known.bytes <= maxBytes && hasSidesAnImageTakes(known)) {
+    await $.fs.copy(from, to)
 
-  for (let attempt = 0; attempt < SHRINK_ATTEMPTS; attempt += 1) {
-    await convertToPng($, path, scratchPath, size)
-    const picture = await readPicture($, scratchPath, caption)
-    await $.fs.remove(scratchPath)
-    const bytes = decodedByteLength(picture.pngBase64)
-    if (bytes <= maxBytes) return picture
-
-    size = sizeWithin({ bytes, pixelWidth: picture.pixelWidth, pixelHeight: picture.pixelHeight }, maxBytes)
+    return
   }
 
-  throw new Error(`still over ${maxBytes} bytes after shrinking ${SHRINK_ATTEMPTS} times`)
+  // A file that is no PNG has no size to go by until it is one, so it is first
+  // made at the largest a drawing takes. That pass mostly measures, so it takes
+  // the fastest compression; where what it makes already fits, it is kept as it is.
+  let size = known ? sizeWithin(known, maxBytes) : `${MAX_IMAGE_SIDE_PIXELS}x${MAX_IMAGE_SIDE_PIXELS}>`
+  let compression = known ? SMALLEST_PNG_COMPRESSION : FASTEST_PNG_COMPRESSION
+  try {
+    for (let attempt = 0; attempt < SHRINK_ATTEMPTS; attempt += 1) {
+      await convertToPng($, from, to, size, compression)
+      const made = await pngSizeOfFile($, to)
+      if (!made) throw new Error(`${to} holds no PNG`)
+
+      const madeBytes = (await $.fs.stat(to)).size
+      if (madeBytes <= maxBytes) return
+
+      size = sizeWithin({ ...made, bytes: madeBytes }, maxBytes)
+      compression = SMALLEST_PNG_COMPRESSION
+    }
+
+    throw new Error(`still over ${maxBytes} bytes after shrinking ${SHRINK_ATTEMPTS} times`)
+  } catch (error) {
+    // What a failed attempt left there would be drawn as if it fitted.
+    await $.fs.remove(to).catch(() => undefined)
+
+    throw error
+  }
+}
+
+async function pngSizeOfFile($: EngineInterface, path: string) {
+  const { base64 } = await $.fs.read(path, { as: 'bytes', length: PNG_HEADER_BYTES })
+
+  return pngSize(base64)
 }
 
 function sizeWithin({ bytes, pixelWidth, pixelHeight }: PngSize & { bytes: number }, maxBytes: number) {
@@ -468,24 +496,14 @@ function sizeWithin({ bytes, pixelWidth, pixelHeight }: PngSize & { bytes: numbe
   return `${Math.max(1, Math.floor(pixelWidth * scale))}x${Math.max(1, Math.floor(pixelHeight * scale))}>`
 }
 
-// A PNG copied as it is, any other format converted to one.
-async function keepAsRead($: EngineInterface, path: string, snapshot: string) {
-  const { base64 } = await $.fs.read(path, { as: 'bytes' })
-  if (pngSize(base64)) {
-    await $.fs.write(snapshot, { base64 })
-  } else {
-    await convertToPng($, path, snapshot)
-  }
-}
-
-async function convertToPng($: EngineInterface, from: string, to: string, size = OWN_SIZE) {
+async function convertToPng($: EngineInterface, from: string, to: string, size: string, compression: number) {
   const { exitCode, stderr } = await $.process.run([
     'vipsthumbnail',
     from,
     '--size',
     size,
     '-o',
-    `${to}[compression=9]`,
+    `${to}[compression=${compression}]`,
   ])
   if (exitCode !== 0) throw new Error(stderr.trim() || `vipsthumbnail exited with ${exitCode}`)
 }
@@ -502,17 +520,12 @@ function snapshotPath(toolUseId: string) {
   return `/tmp/image-viewer-read-${toolUseId}.png`
 }
 
-// A call's pictures, kept where its row finds them by the call's id: Claude
+// A call's pictures are kept where its row finds them by the call's id: Claude
 // Code keeps no large result of a call a script makes, and a send's result
-// holds no picture at all. The captions go last: a row that finds them finds
-// every picture.
-async function keepShownPictures($: EngineInterface, toolUseId: string, pictures: Picture[]) {
-  await Promise.all(
-    pictures.map((picture, index) =>
-      $.fs.write(shownPicturePath(toolUseId, index), { base64: picture.pngBase64 }),
-    ),
-  )
-  await $.fs.write(shownCaptionsPath(toolUseId), JSON.stringify(pictures.map(picture => picture.caption ?? '')))
+// holds no picture at all. Their captions are written once every picture is,
+// so a row that finds them finds every picture.
+async function keepShownCaptions($: EngineInterface, toolUseId: string, captions: string[]) {
+  await $.fs.write(shownCaptionsPath(toolUseId), JSON.stringify(captions))
 }
 
 async function keptShownPictures($: EngineInterface, toolUseId: string) {
@@ -540,8 +553,8 @@ function isBase64(text: string) {
 }
 
 function pngSize(base64: string): PngSize | undefined {
-  const header = Uint8Array.from(atob(base64.slice(0, 32)), char => char.charCodeAt(0))
-  if (header.length < 24 || PNG_SIGNATURE.some((byte, index) => header[index] !== byte)) {
+  const header = Uint8Array.from(atob(base64.slice(0, (PNG_HEADER_BYTES / 3) * 4)), char => char.charCodeAt(0))
+  if (header.length < PNG_HEADER_BYTES || PNG_SIGNATURE.some((byte, index) => header[index] !== byte)) {
     return undefined
   }
 

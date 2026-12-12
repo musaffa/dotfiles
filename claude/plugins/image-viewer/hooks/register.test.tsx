@@ -38,12 +38,23 @@ function stubDisk(on: Parameters<TestBody>[1], fileOnDisk: string) {
 
     return { value: undefined }
   })
+  on('fs.copy', (_, e) => {
+    files.set(e.to, files.get(e.from) ?? fileOnDisk)
+
+    return { value: undefined }
+  })
   on('fs.exists', (_, e) => ({ value: files.has(e.path) }))
+  on('fs.stat', (_, e) => ({ value: fileStat(files.get(e.path) ?? fileOnDisk) }))
   on('fs.read', (_, e) => {
     const held = files.get(e.path) ?? fileOnDisk
 
     return { value: e.as === 'bytes' ? { base64: held } : held }
   })
+}
+
+// What a stat answers of a file holding these bytes, or of one this size.
+function fileStat(base64: string, size = atob(base64).length) {
+  return { kind: 'file', size, mtimeMs: 0, isLink: false } as const
 }
 
 // What a send answers: each file it delivered, and whether that file is an image.
@@ -149,6 +160,7 @@ test('draws a file as it was read, at its own size, over the copy Read shrank fo
   })
   on('fs.exists', (_, e) => ({ value: files.has(e.path) }))
   on('fs.read', (_, e) => ({ value: { base64: files.get(e.path) ?? '' } }))
+  on('fs.stat', (_, e) => ({ value: fileStat(files.get(e.path) ?? '') }))
 
   await $.tool.call({ tool: 'Read', tool_use_id: 'toolu_snapshot', file_path: '/shots/page.png' })
   const ui = await $.ui.mount({
@@ -174,6 +186,12 @@ test('draws a file Read kept whole from that copy, whatever the file holds since
     return { value: { exitCode: 0, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
   on('fs.read', () => ({ value: { base64: PNG_1200_BY_80 } }))
+  on('fs.stat', () => ({ value: fileStat(PNG_1200_BY_80) }))
+  on('fs.copy', (_, e) => {
+    files.set(e.to, PNG_1200_BY_80)
+
+    return { value: undefined }
+  })
   on('fs.write', (_, e) => {
     files.set(e.path, PNG_1200_BY_80)
 
@@ -201,6 +219,8 @@ test('draws a file Read kept whole from that copy, whatever the file holds since
 
 test('shows a PNG as the file holds it, with nothing to convert it', async ($, on) => {
   on('fs.read', () => ({ value: { base64: PNG_600_BY_40 } }))
+  on('fs.stat', () => ({ value: fileStat(PNG_600_BY_40) }))
+  on('fs.copy', () => ({ value: undefined }))
   on('process.run', () => ({ value: NO_VIPS }))
 
   const answer = await $.tool.call({
@@ -231,6 +251,8 @@ test('refuses an image it cannot convert to a PNG, naming the file and why', asy
 
 test('tells the model which images it showed by their labels alone', async ($, on) => {
   on('fs.read', () => ({ value: { base64: PNG_600_BY_40 } }))
+  on('fs.stat', () => ({ value: fileStat(PNG_600_BY_40) }))
+  on('fs.copy', () => ({ value: undefined }))
 
   const answer = await $.tool.call({
     tool: SHOW_TOOL,
@@ -337,6 +359,7 @@ test('shrinks a picture whose side is longer than Claude Code draws, and draws i
     return { value: undefined }
   })
   on('fs.read', (_, e) => ({ value: { base64: files.get(e.path) ?? '' } }))
+  on('fs.stat', (_, e) => ({ value: fileStat(files.get(e.path) ?? '') }))
   on('fs.remove', (_, e) => {
     files.delete(e.path)
 
@@ -379,6 +402,12 @@ test('draws the pictures a send delivers under its row, each as it was sent', as
     return { value: undefined }
   })
   on('fs.exists', (_, e) => ({ value: files.has(e.path) }))
+  on('fs.stat', (_, e) => ({ value: fileStat(files.get(e.path) ?? fileOnDisk) }))
+  on('fs.copy', (_, e) => {
+    files.set(e.to, files.get(e.from) ?? fileOnDisk)
+
+    return { value: undefined }
+  })
   on('fs.read', (_, e) => {
     const held = files.get(e.path) ?? fileOnDisk
 
@@ -459,4 +488,80 @@ test("draws no picture of a file a send didn't deliver as an image", async ($, o
   expect(await ui.keepsBeneath()).toBe(true)
   expect(await ui.find({ type: 'Image' })).toBeUndefined()
   await ui.unmount()
+})
+
+test('keeps a sent picture too large to read whole fitted to what its row draws', async ($, on) => {
+  // A PNG of 10 MiB, which no read takes whole.
+  const photo = '/shots/photo.png'
+  const sizesAsked: string[] = []
+  const files = new Map<string, string>()
+  on('tool.call', { tool: 'SendUserFile' }, () => ({ result: sentFiles([photo]) }))
+  on('fs.read', (_, e) => {
+    if (e.path === photo && e.length === undefined) throw new Error('over 4 MiB')
+    const held = files.get(e.path) ?? PNG_1200_BY_80
+
+    return { value: e.as === 'bytes' ? { base64: held } : held }
+  })
+  on('fs.stat', (_, e) => ({
+    value: fileStat(files.get(e.path) ?? PNG_1200_BY_80, e.path === photo ? 10 * 1024 * 1024 : undefined),
+  }))
+  on('fs.write', (_, e) => {
+    files.set(e.path, e.base64 ?? e.text)
+
+    return { value: undefined }
+  })
+  on('fs.exists', (_, e) => ({ value: files.has(e.path) }))
+  on('process.run', (_, e) => {
+    sizesAsked.push(e.argv[e.argv.indexOf('--size') + 1] ?? '')
+    files.set((e.argv[e.argv.indexOf('-o') + 1] ?? '').replace(/\[.*\]$/, ''), PNG_600_BY_40)
+
+    return { value: { exitCode: 0, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+  })
+
+  await $.tool.call({ tool: 'SendUserFile', tool_use_id: 'toolu_send_large', files: [photo], status: 'normal' })
+  const ui = await $.ui.mount({
+    plugin: PLUGIN,
+    surface: 'terminal',
+    component: 'ToolResult',
+    props: { tool_use_id: 'toolu_send_large', tool: 'SendUserFile', output: sentFiles([photo]), isErrored: false },
+    viewport: VIEWPORT,
+  })
+
+  expect(sizesAsked).toHaveLength(1)
+  expect(Number(sizesAsked[0]?.split('x')[0])).toBeLessThan(1200)
+  expect((await ui.find({ type: 'Image' }))?.props).toMatchObject({ columns: 60, rows: 2 })
+  await ui.unmount()
+})
+
+test("fits each of a show's pictures to its share of the drawing", async ($, on) => {
+  // Each file is 1.5 MiB: within what a drawing holds, and over half of it.
+  const sizesAsked: string[] = []
+  const files = new Map<string, string>()
+  on('fs.read', (_, e) => ({ value: { base64: files.get(e.path) ?? PNG_1200_BY_80 } }))
+  on('fs.stat', (_, e) => ({
+    value: fileStat(files.get(e.path) ?? PNG_1200_BY_80, files.has(e.path) ? undefined : 1.5 * 1024 * 1024),
+  }))
+  on('fs.write', (_, e) => {
+    files.set(e.path, e.base64 ?? e.text)
+
+    return { value: undefined }
+  })
+  on('process.run', (_, e) => {
+    sizesAsked.push(e.argv[e.argv.indexOf('--size') + 1] ?? '')
+    files.set((e.argv[e.argv.indexOf('-o') + 1] ?? '').replace(/\[.*\]$/, ''), PNG_600_BY_40)
+
+    return { value: { exitCode: 0, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+  })
+
+  const answer = await $.tool.call({
+    tool: SHOW_TOOL,
+    tool_use_id: 'toolu_show_shares',
+    images: [{ path: '/shots/a.png', label: 'A' }, { path: '/shots/b.png', label: 'B' }],
+  })
+
+  expect(answer.isError).toBeFalsy()
+  expect(sizesAsked).toHaveLength(2)
+  for (const size of sizesAsked) {
+    expect(Number(size.split('x')[0])).toBeLessThan(1200)
+  }
 })
