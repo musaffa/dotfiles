@@ -1,27 +1,6 @@
 import type { EngineInterface, McpContentBlock, Register, RenderInput } from 'claude-code'
 
 const SHOW_TOOL = 'mcp__image-viewer__show'
-
-// A person following the session from another device, such as their phone,
-// sees only what the conversation holds, and a plugin's own tool call is never
-// written into it, so the pictures drawn here stay in the terminal. The model
-// is told to send the pictures the person should see with SendUserFile, whose
-// rows this viewer draws as well.
-const SEND_PICTURES_SECTION = {
-  id: 'image-viewer:send-pictures',
-  text:
-    '# Pictures for the user\n\n' +
-    'Where SendUserFile is available, the user can follow this session from another device, ' +
-    'such as their phone, which shows only what is sent to it: a picture drawn in the ' +
-    "terminal by a Read or by the image viewer's show tool never reaches it. Send every " +
-    'picture you want the user to see with SendUserFile instead; the image viewer draws ' +
-    "a send's pictures in the terminal too, under the send's caption, or each under its " +
-    "file's name where one send holds several. For a choice between versions of a design, " +
-    'send each version on its own, captioned the way your question names it. A send from ' +
-    'a script reaches the other device only once that script ends, so never ask about its ' +
-    'pictures from the script that sent them.',
-  scope: 'session',
-} as const
 const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
 
 // Claude Code refuses to draw a tree whose pictures add up to over 2 MiB, so
@@ -152,13 +131,6 @@ export const register: Register = on => {
     })
 
     return next(e)
-  })
-
-  on('prompt.compose', async ($, e, next) => {
-    const composed = await next(e)
-    if (!e.surfaces.includes('terminal')) return composed
-
-    return { ...composed, sections: [...composed.sections, SEND_PICTURES_SECTION] }
   })
 
   on('tool.run', { tool: SHOW_TOOL }, async ($, e) => {

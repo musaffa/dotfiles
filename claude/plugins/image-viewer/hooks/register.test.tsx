@@ -369,20 +369,6 @@ test('shrinks a picture whose side is longer than Claude Code draws, and draws i
   await ui.unmount()
 })
 
-test("tells the model to send the user's pictures with SendUserFile where a terminal draws them", async ($, on) => {
-  // The engine's own sections, beneath the plugin's.
-  on('prompt.compose', () => ({ sections: [{ id: 'intro', text: 'You are Claude Code.', scope: 'shared' }] }))
-  const composeFor = (surfaces: ('terminal' | 'desktop')[]) =>
-    $.prompt.compose({ model: 'claude', promptModel: 'claude', surfaces, tools: [], outputStyle: null, traits: [] })
-
-  const inTerminal = await composeFor(['terminal'])
-  const rule = inTerminal.sections.find(section => section.id === 'image-viewer:send-pictures')
-  expect(rule?.text).toContain('SendUserFile')
-
-  const inDesktop = await composeFor(['desktop'])
-  expect(inDesktop.sections.map(section => section.id)).not.toContain('image-viewer:send-pictures')
-})
-
 test('draws the pictures a send delivers under its row, each as it was sent', async ($, on) => {
   // The file is 600 by 40 when sent, and 1200 by 80 by the time its row is drawn.
   let fileOnDisk = PNG_600_BY_40
