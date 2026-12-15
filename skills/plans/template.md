@@ -54,6 +54,11 @@ too.
   takes its tests along.
 - **Ask before deleting code that was unused before the change**, even where
   a phase names it.
+- **What a phase lists is read again before it is built**: an earlier phase
+  may have moved or renamed it.
+- **A rename changes the declaration and every use together**, in the code,
+  the tests, `_templates/` and the docs, and the new name is first searched for
+  with `rg -w` across every project the plan covers.
 
 ## Today
 

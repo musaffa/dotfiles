@@ -16,6 +16,9 @@ The usual way to write one by accident is to let the setup do the asserting — 
 factory that already puts the record in the state under test, a stub returning
 the value being checked, a fixture carrying the total the code should compute.
 
+A check that builds its cases from data is broken once for each way the data
+can drift: the building can drop a case without a sound.
+
 ### Test the behaviour, not the way it is reached
 
 What was returned, what was written, what the caller can see afterwards. Not

@@ -21,6 +21,12 @@ domain already has, and leave the rest stated at the call site. Bundling
 unrelated steps, or extracting only because code repeats, hides what the call
 site said plainly. This holds for specs as much as for code.
 
+## A fact has one home
+
+A limit, a list or a word lives in one place, and everything else reads it
+there. Where another project has to keep a copy, a test holds the copy to its
+home; where none can, the copy names the file it follows.
+
 ## Fewer lines is not a reason
 
 Line count is paid once by whoever writes it and never by anyone reading;

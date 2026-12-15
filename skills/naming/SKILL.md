@@ -24,7 +24,8 @@ suffixes; what follows is what it says.
 
 What a type already says stays out of a name; what it cannot say — a unit, a
 bound, whether a value is raw or escaped — goes in. Use the domain's word, or
-the codebase's where it has one: one concept, one word. An adjective or
+the codebase's where it has one: one concept, one word. Where a screen names a
+concept, the code uses the screen's word. An adjective or
 participle on its own names a yes or no, and nothing else. A word that would
 fit anything, such as data, info, manager, helper, util, handle or process, is
 no name where a specific one exists. Nor is history, such as new, old, a
