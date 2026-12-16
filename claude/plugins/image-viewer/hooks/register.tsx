@@ -1,5 +1,7 @@
 import type { EngineInterface, McpContentBlock, Register, RenderInput } from 'claude-code'
 
+import type { GifSliderProps, GifStepRequest } from './gif-slider'
+
 const SHOW_TOOL = 'mcp__image-viewer__show'
 const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
 // A PNG's signature, then its first chunk's length and type and the width and
@@ -41,6 +43,27 @@ const GAP_COLUMNS = 2
 // from breaking into a word a line.
 const MIN_CAPTION_COLUMNS = 24
 
+// An Image draws a still picture, so a GIF plays by showing its frames one by
+// one. It plays this many times each time it comes on screen, then rests on its
+// last frame: every frame goes through tmux whole, which costs for as long as
+// it moves.
+const GIF_PLAYS = 3
+
+// A terminal blanks an Image from the moment its next picture starts to arrive
+// until all of it has, so a GIF is a strip of Images with one in view: each frame
+// arrives in one out of view, and the strip then slides to it. A third holds the
+// frame just left, which stays on screen until the terminal has the slide.
+const GIF_IMAGES = 3
+
+// Film's rate, near enough; a GIF with more frames than this skips some.
+const MIN_GIF_FRAME_MS = 40
+const GIF_SIGNATURE = 'GIF8'
+
+// A GIF's delays are in hundredths of a second, and browsers play one under two
+// of them at ten frames a second.
+const MIN_GIF_DELAY = 2
+const DELAY_FOR_A_SHORTER_ONE = 10
+
 // The pictures each call's result carries, once found, so that a redraw reads
 // no file again, and those fitted to a drawing's budget. Each cache lets go of
 // the pictures drawn longest ago once the base64 it holds passes this.
@@ -48,7 +71,9 @@ const MAX_CACHED_BASE64_LENGTH = 16 * 1024 * 1024
 
 type PngSize = { pixelWidth: number; pixelHeight: number }
 
-type Picture = PngSize & { caption?: string; pngBase64: string }
+// A GIF's picture is its first frame, drawn until its frames are ready.
+type Picture = PngSize & { caption?: string; pngBase64: string; gifPath?: string }
+type Gif = Picture & { gifPath: string }
 
 class PictureCache {
   #picturesByKey = new Map<string, Picture[]>()
@@ -87,6 +112,14 @@ class PictureCache {
 const picturesByCall = new PictureCache()
 const fittedByDrawing = new PictureCache()
 
+// How far a play has got: the frame in view, counted on through every play, the
+// Image that holds it, and when it came into view, in milliseconds from the start.
+type GifPlay = { startedAt: number; frame: number; shownAt: number; image: number; step: number }
+
+type DrawnGif = { gif: Gif; rows: number; maxBytes: number; play?: GifPlay }
+
+const drawnGifs = new Map<string, DrawnGif>()
+
 type Call = { id: string; tool: string; input: unknown; output: unknown }
 
 export const register: Register = on => {
@@ -102,12 +135,13 @@ export const register: Register = on => {
         'user to see it: a Read puts it in your context. Call it for an image no tool has ' +
         'returned, and before asking the user to choose between versions of a design: show ' +
         'every version in one call, each labelled the way your question names it. Takes PNG, ' +
-        'JPEG, WebP, GIF or SVG files; render HTML to a PNG screenshot first. Images are drawn ' +
-        'a pixel to about a pixel, so take every screenshot, whether you show it, send it or ' +
-        'Read it, at a device scale factor of 1, and do not line up so many in a row that the ' +
-        'combined image is scaled down to fit the terminal: start another row. To check ' +
-        'something yourself, measure it instead of taking a screenshot where you can; otherwise ' +
-        'crop the screenshot to that part, and say it is only your check.',
+        'JPEG, WebP, GIF or SVG files; render HTML to a PNG screenshot first, and motion to a ' +
+        'GIF, which plays. Images are drawn a pixel to about a pixel, so take every ' +
+        'screenshot, whether you show it, send it or Read it, at a device scale factor of 1, ' +
+        'and do not line up so many in a row that the combined image is scaled down to fit the ' +
+        'terminal: start another row. To check something yourself, measure it instead of taking ' +
+        'a screenshot where you can; otherwise crop the screenshot to that part, and say it is ' +
+        'only your check.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -147,7 +181,7 @@ export const register: Register = on => {
     const outcomes = await Promise.allSettled(
       e.images.map(async (image, index) => {
         const kept = shownPicturePath(e.tool_use_id, index)
-        await copyFitted($, image.path, kept, share)
+        await keepPicture($, image.path, kept, share)
 
         return readPicture($, kept)
       }),
@@ -185,7 +219,7 @@ export const register: Register = on => {
     const answer = await next(e)
     if (readImageIn(answer.result)) {
       try {
-        await copyFitted($, e.file_path, snapshotPath(e.tool_use_id), MAX_PNG_BYTES_PER_DRAWING)
+        await keepPicture($, e.file_path, snapshotPath(e.tool_use_id), MAX_PNG_BYTES_PER_DRAWING)
       } catch {
         // Drawn from the copy Read kept instead.
       }
@@ -205,7 +239,7 @@ export const register: Register = on => {
 
     try {
       const share = shareOfDrawing(paths.length)
-      await Promise.all(paths.map((path, index) => copyFitted($, path, shownPicturePath(e.tool_use_id, index), share)))
+      await Promise.all(paths.map((path, index) => keepPicture($, path, shownPicturePath(e.tool_use_id, index), share)))
       await keepShownCaptions(
         $,
         e.tool_use_id,
@@ -216,6 +250,18 @@ export const register: Register = on => {
     }
 
     return answer
+  })
+
+  on('ui.message', { module: 'hooks/gif-slider.tsx' }, async ($, e) => {
+    const { isFirst } = e.data as GifStepRequest
+    try {
+      const props = await nextGifStep($, e.requestId, e.element, isFirst)
+
+      return props ? { props } : {}
+    } catch {
+      // It rests on the frame in view.
+      return {}
+    }
   })
 
   on('ui.render', { component: 'ToolResult' }, async ($, e, next) => {
@@ -278,7 +324,8 @@ function gallery(
   e: RenderInput<'ToolResult' | 'ToolGroup', 'terminal'>,
   pictures: Picture[],
 ) {
-  const { Box, Image, Text } = $.ui.resolve(e)
+  const { Box, Client, Image, Text } = $.ui.resolve(e)
+  const gifImageBytes = shareOfGifImage(pictures)
   const availableColumns = Math.max(MIN_CAPTION_COLUMNS, (e.viewport?.columns ?? 80) - MARGIN_COLUMNS)
 
   return (
@@ -288,15 +335,33 @@ function gallery(
         const slotColumns = picture.caption
           ? Math.min(availableColumns, Math.max(columns, MIN_CAPTION_COLUMNS))
           : columns
+        const slider = gifSliderProps(e, picture, rows, gifImageBytes)
+        const image = (key?: string) => (
+          <Image
+            key={key}
+            source={{ png: picture.pngBase64 }}
+            columns={columns}
+            rows={rows}
+            alt={picture.caption ?? 'image'}
+          />
+        )
 
         return (
           <Box flexDirection="column" width={slotColumns}>
-            <Image
-              source={{ png: picture.pngBase64 }}
-              columns={columns}
-              rows={rows}
-              alt={picture.caption ?? 'image'}
-            />
+            {picture.gifPath && slider ? (
+              <Box flexDirection="column" height={rows} overflow="hidden">
+                <Box flexDirection="column" height={rows * GIF_IMAGES} flexShrink={0} justifyContent="flex-end">
+                  <Box flexDirection="column" height={rows * GIF_IMAGES} flexShrink={0}>
+                    {Array.from({ length: GIF_IMAGES }, (_, index) => image(gifImageKey(picture.gifPath!, index)))}
+                  </Box>
+                  <Box flexShrink={0}>
+                    <Client key={picture.gifPath} module="./gif-slider.tsx" props={slider} />
+                  </Box>
+                </Box>
+              </Box>
+            ) : (
+              image()
+            )}
             {picture.caption ? <Text bold>{picture.caption}</Text> : null}
           </Box>
         )
@@ -325,10 +390,12 @@ async function findPictures($: EngineInterface, call: Call): Promise<Picture[]> 
     const bytes = isBase64(image.base64) ? image.base64 : undefined
     const isWhole = bytes !== undefined && image.originalSize === decodedByteLength(bytes)
     const snapshot = snapshotPath(call.id)
-    if (!isWhole && (await $.fs.exists(snapshot))) return [await readPicture($, snapshot)]
+    if (!isWhole && (await $.fs.exists(snapshot))) return [await readKeptPicture($, snapshot)]
     if (bytes === undefined) return []
 
-    return [await pictureFromBytes($, bytes, `${call.id}-read`)]
+    const picture = await pictureFromBytes($, bytes, `${call.id}-read`)
+
+    return [{ ...picture, gifPath: await keptGifPath($, snapshot) }]
   }
 
   if (call.tool === 'SendUserFile') return keptShownPictures($, call.id)
@@ -345,7 +412,10 @@ async function findPictures($: EngineInterface, call: Call): Promise<Picture[]> 
       // The show tool's labels come before their pictures; another tool's
       // text says what the call did, which its row already does.
       const caption = call.tool === SHOW_TOOL ? label : undefined
-      pictures.push(await pictureFromBytes($, block.data, `${call.id}-${index}`, caption))
+      const picture = await pictureFromBytes($, block.data, `${call.id}-${index}`, caption)
+      const gifPath =
+        call.tool === SHOW_TOOL ? await keptGifPath($, shownPicturePath(call.id, pictures.length)) : undefined
+      pictures.push({ ...picture, gifPath })
     }
   }
 
@@ -433,7 +503,7 @@ async function shrunk($: EngineInterface, picture: Picture, maxBytes: number, sc
     const fitted = await readPicture($, outputPath, picture.caption)
     await $.fs.remove(outputPath)
 
-    return fitted
+    return { ...fitted, gifPath: picture.gifPath }
   } finally {
     await $.fs.remove(inputPath)
   }
@@ -519,6 +589,172 @@ async function readPicture($: EngineInterface, path: string, caption?: string): 
   return { caption, pngBase64: base64, ...size }
 }
 
+// Keeps a file as the PNG a drawing takes, and a GIF whole beside it, to play.
+async function keepPicture($: EngineInterface, from: string, kept: string, maxBytes: number) {
+  const { base64 } = await $.fs.read(from, { as: 'bytes', length: GIF_SIGNATURE.length })
+  const isGif = atob(base64).startsWith(GIF_SIGNATURE)
+  await copyFitted($, from, kept, isGif ? Math.floor(maxBytes / GIF_IMAGES) : maxBytes)
+  if (isGif) await $.fs.copy(from, gifPathBeside(kept))
+}
+
+async function readKeptPicture($: EngineInterface, kept: string, caption?: string): Promise<Picture> {
+  return { ...(await readPicture($, kept, caption)), gifPath: await keptGifPath($, kept) }
+}
+
+async function keptGifPath($: EngineInterface, kept: string) {
+  const path = gifPathBeside(kept)
+
+  return (await $.fs.exists(path)) ? path : undefined
+}
+
+function gifPathBeside(kept: string) {
+  return kept.replace(/\.png$/, '.gif')
+}
+
+// Where a GIF's strip stands in a drawing of it. None for a picture that does
+// not move, nor for a GIF off screen: its slider goes, so that back on screen
+// another starts another play.
+function gifSliderProps(
+  { requestId, props }: RenderInput<'ToolResult' | 'ToolGroup', 'terminal'>,
+  picture: Picture,
+  rows: number,
+  maxBytes: number,
+): GifSliderProps | undefined {
+  const { gifPath } = picture
+  if (!gifPath || decodedByteLength(picture.pngBase64) > maxBytes) return undefined
+
+  const id = drawnGifId(requestId, gifPath)
+  if (props.onScreen === null) {
+    drawnGifs.delete(id)
+
+    return undefined
+  }
+
+  const play = drawnGifs.get(id)?.play
+  drawnGifs.set(id, { gif: { ...picture, gifPath }, rows, maxBytes, play })
+
+  return { offset: (play?.image ?? 0) * rows, step: play?.step ?? 0 }
+}
+
+// Answers once the next frame is due and an Image out of view holds it, with
+// where the strip then stands; nothing once the last play is over.
+async function nextGifStep(
+  $: EngineInterface,
+  requestId: string,
+  gifPath: string,
+  isFirst: boolean,
+): Promise<GifSliderProps | undefined> {
+  const drawn = drawnGifs.get(drawnGifId(requestId, gifPath))
+  if (!drawn) return undefined
+
+  const delays = await gifFrameDelays($, drawn.gif, drawn.maxBytes)
+  if (isFirst) {
+    drawn.play = { startedAt: await $.clock.now(), frame: 0, shownAt: 0, image: 0, step: 0 }
+  }
+  const { play } = drawn
+  const frameEnds = gifFrameEnds(delays)
+  const lastFrame = frameEnds.length - 1
+  if (!play || delays.length < 2 || play.frame >= lastFrame) return undefined
+
+  const earliest = Math.max((await $.clock.now()) - play.startedAt, play.shownAt + MIN_GIF_FRAME_MS)
+  const frameThen = frameEnds.findIndex(end => end > earliest)
+  const frame = frameThen === -1 ? lastFrame : Math.max(play.frame + 1, frameThen)
+  const { base64 } = await $.fs.read(gifFramePath(gifPath, frame % delays.length), { as: 'bytes' })
+  if (decodedByteLength(base64) > drawn.maxBytes) return undefined
+
+  const image = (play.image + 1) % GIF_IMAGES
+  const { deny } = await $.ui.blit({ requestId, key: gifImageKey(gifPath, image), source: { png: base64 } })
+  if (deny) return undefined
+
+  const shownAt = Math.max(earliest, frameEnds[frame - 1]!)
+  await $.clock.sleep(Math.max(0, play.startedAt + shownAt - (await $.clock.now())))
+  Object.assign(play, { frame, shownAt, image, step: play.step + 1 })
+
+  return { offset: image * drawn.rows, step: play.step }
+}
+
+function drawnGifId(requestId: string, gifPath: string) {
+  return `${requestId} ${gifPath}`
+}
+
+// When each frame of every play ends, in milliseconds from the first's start.
+function gifFrameEnds(delays: number[]) {
+  let end = 0
+
+  return Array.from({ length: GIF_PLAYS }, () => delays)
+    .flat()
+    .map(delay => (end += delay))
+}
+
+function gifImageKey(gifPath: string, index: number) {
+  return `${gifPath} ${index}`
+}
+
+// What the pictures that are no GIF leave of a drawing, shared between the
+// GIFs' Images.
+function shareOfGifImage(pictures: Picture[]) {
+  const stillBytes = pictures
+    .filter(picture => !picture.gifPath)
+    .reduce((sum, picture) => sum + decodedByteLength(picture.pngBase64), 0)
+  const gifCount = pictures.filter(picture => picture.gifPath).length
+
+  return Math.floor((MAX_PNG_BYTES_PER_DRAWING - stillBytes) / Math.max(1, gifCount * GIF_IMAGES))
+}
+
+// How long each frame shows, in milliseconds, its frames made PNGs of at most
+// `maxBytes` the first time. The delays are written last, so finding them finds
+// every frame.
+async function gifFrameDelays($: EngineInterface, { gifPath, pixelWidth, pixelHeight }: Gif, maxBytes: number) {
+  const delaysPath = `${gifPath}.json`
+  if (await $.fs.exists(delaysPath)) return JSON.parse(await $.fs.read(delaysPath)) as number[]
+
+  let size = `${pixelWidth}x${pixelHeight}`
+  for (let attempt = 0; attempt < SHRINK_ATTEMPTS; attempt += 1) {
+    const delays = await splitGif($, gifPath, size)
+    const framePaths = delays.map((_, index) => gifFramePath(gifPath, index))
+    const largest = (await Promise.all(framePaths.map(async path => ({ path, bytes: (await $.fs.stat(path)).size })))).reduce(
+      (one, other) => (other.bytes > one.bytes ? other : one),
+    )
+    if (largest.bytes <= maxBytes) {
+      await $.fs.write(delaysPath, JSON.stringify(delays))
+
+      return delays
+    }
+
+    const made = await pngSizeOfFile($, largest.path)
+    if (!made) break
+    size = sizeWithin({ ...made, bytes: largest.bytes }, maxBytes)
+  }
+
+  throw new Error(`a frame is still over ${maxBytes} bytes after shrinking`)
+}
+
+async function splitGif($: EngineInterface, gifPath: string, size: string) {
+  const { exitCode, stdout, stderr } = await $.process.run([
+    'convert',
+    gifPath,
+    '-coalesce',
+    '-resize',
+    size,
+    '-write',
+    gifFramePath(gifPath, '%d'),
+    '-format',
+    '%T ',
+    'info:',
+  ])
+  if (exitCode !== 0) throw new Error(stderr.trim() || `convert exited with ${exitCode}`)
+
+  return stdout
+    .trim()
+    .split(' ')
+    .map(Number)
+    .map(delay => (delay < MIN_GIF_DELAY ? DELAY_FOR_A_SHORTER_ONE : delay) * 10)
+}
+
+function gifFramePath(gifPath: string, index: number | '%d') {
+  return `${gifPath}-${index}.png`
+}
+
 function snapshotPath(toolUseId: string) {
   return `/tmp/image-viewer-read-${toolUseId}.png`
 }
@@ -538,7 +774,7 @@ async function keptShownPictures($: EngineInterface, toolUseId: string) {
   const captions = JSON.parse(await $.fs.read(captionsPath)) as string[]
 
   return Promise.all(
-    captions.map((caption, index) => readPicture($, shownPicturePath(toolUseId, index), caption)),
+    captions.map((caption, index) => readKeptPicture($, shownPicturePath(toolUseId, index), caption)),
   )
 }
 

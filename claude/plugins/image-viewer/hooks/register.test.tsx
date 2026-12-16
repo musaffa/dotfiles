@@ -1,4 +1,4 @@
-import { expect, test, type TestBody } from 'claude-code/testing'
+import { expect, mock, test, type TestBody } from 'claude-code/testing'
 
 const PLUGIN = 'image-viewer'
 const SHOW_TOOL = 'mcp__image-viewer__show'
@@ -114,7 +114,9 @@ test("lays a folded group's pictures side by side at their own size, each under 
   await ui.unmount()
 })
 
-test("draws the show tool's pictures at their own size however many it shows", async $ => {
+test("draws the show tool's pictures at their own size however many it shows", async ($, on) => {
+  on('fs.exists', () => ({ value: false }))
+
   const blocks = ['A', 'B', 'C', 'D', 'E', 'F'].flatMap(label => [
     { type: 'text', text: label },
     { type: 'image', data: PNG_600_BY_40, mimeType: 'image/png' },
@@ -358,6 +360,7 @@ test('shrinks a picture whose side is longer than Claude Code draws, and draws i
 
     return { value: undefined }
   })
+  on('fs.exists', (_, e) => ({ value: files.has(e.path) }))
   on('fs.read', (_, e) => ({ value: { base64: files.get(e.path) ?? '' } }))
   on('fs.stat', (_, e) => ({ value: fileStat(files.get(e.path) ?? '') }))
   on('fs.remove', (_, e) => {
@@ -564,4 +567,148 @@ test("fits each of a show's pictures to its share of the drawing", async ($, on)
   for (const size of sizesAsked) {
     expect(Number(size.split('x')[0])).toBeLessThan(1200)
   }
+})
+
+// A GIF whose frames last these hundredths of a second, sent, and its row drawn.
+// `look` answers the picture in view; `arrivals` says of each that came into
+// view whether an Image out of view held it first.
+async function drawSentGif(
+  $: Parameters<TestBody>[0],
+  on: Parameters<TestBody>[1],
+  toolUseId: string,
+  frames: { png: string; delay: number }[],
+) {
+  const clock = mock.clock(on)
+  const files = new Map([['/shots/film.gif', btoa('GIF89a')]])
+  on('fs.write', (_, e) => {
+    files.set(e.path, e.base64 ?? e.text)
+
+    return { value: undefined }
+  })
+  on('fs.copy', (_, e) => {
+    files.set(e.to, files.get(e.from) ?? '')
+
+    return { value: undefined }
+  })
+  on('fs.exists', (_, e) => ({ value: files.has(e.path) }))
+  on('fs.stat', (_, e) => ({ value: fileStat(files.get(e.path) ?? '') }))
+  on('fs.read', (_, e) => {
+    const held = files.get(e.path) ?? ''
+
+    return { value: e.as === 'bytes' ? { base64: held } : held }
+  })
+  on('process.run', (_, e) => {
+    const isSplit = e.argv[0] === 'convert'
+    if (isSplit) {
+      const framePaths = e.argv[e.argv.indexOf('-write') + 1] ?? ''
+      frames.forEach(({ png }, index) => files.set(framePaths.replace('%d', String(index)), png))
+    } else {
+      files.set((e.argv[e.argv.indexOf('-o') + 1] ?? '').replace(/\[.*\]$/, ''), frames[0]!.png)
+    }
+    const stdout = isSplit ? frames.map(({ delay }) => `${delay} `).join('') : ''
+
+    return { value: { exitCode: 0, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+  })
+  on('tool.call', { tool: 'SendUserFile' }, () => ({ result: sentFiles(['/shots/film.gif']) }))
+
+  let keyInView: string | undefined
+  const swappedIn = new Map<string, string>()
+  const swapsOutOfView: boolean[] = []
+  on('ui.blit', (_, e) => {
+    if ('source' in e && 'png' in e.source) swappedIn.set(e.key, e.source.png)
+    swapsOutOfView.push(e.key !== keyInView)
+
+    return { value: {} }
+  })
+
+  await $.tool.call({ tool: 'SendUserFile', tool_use_id: toolUseId, files: ['/shots/film.gif'], status: 'normal' })
+  const props = { tool_use_id: toolUseId, tool: 'SendUserFile', output: sentFiles(['/shots/film.gif']), isErrored: false }
+  const ui = await $.ui.mount({ plugin: PLUGIN, surface: 'terminal', component: 'ToolResult', props, viewport: VIEWPORT })
+  const look = async () => {
+    await clock.settle()
+    const images = await ui.findAll({ type: 'Image' })
+    const slider = await ui.find({ type: 'Client' })
+    const push = slider && (await ui.find({ type: 'Box', in: String(slider.props.key) }))
+    const offset = Number(push?.props.height ?? 0)
+    const image = images[offset / Number(images[0]!.props.rows)]!
+    keyInView = image.props.key as string | undefined
+
+    return swappedIn.get(keyInView ?? '') ?? (image.props.source as { png: string }).png
+  }
+  const scroll = async (isOnScreen: boolean) => {
+    swappedIn.clear()
+    await ui.redraw({ ...props, onScreen: isOnScreen ? { first: 0, last: 2, of: 3 } : null })
+  }
+
+  return { ui, clock, look, scroll, swapsOutOfView }
+}
+
+test('plays a GIF three times at its own speed, then rests on its last frame', async ($, on) => {
+  const { ui, clock, look } = await drawSentGif($, on, 'toolu_gif', [
+    { png: PNG_600_BY_40, delay: 8 },
+    { png: PNG_1200_BY_80, delay: 4 },
+  ])
+
+  const inView: string[] = []
+  for (let frame = 0; frame < 12; frame += 1) {
+    inView.push((await look()) === PNG_600_BY_40 ? 'first' : 'last')
+    await clock.advance(40)
+  }
+
+  const play = ['first', 'first', 'last']
+  expect(inView).toEqual([...play, ...play, ...play, 'last', 'last', 'last'])
+  await ui.unmount()
+})
+
+test("loads each of a GIF's frames out of view", async ($, on) => {
+  const { ui, clock, look, swapsOutOfView } = await drawSentGif($, on, 'toolu_gif_loaded', [
+    { png: PNG_600_BY_40, delay: 4 },
+    { png: PNG_1200_BY_80, delay: 4 },
+    { png: PNG_3000_BY_100, delay: 4 },
+  ])
+
+  for (let frame = 0; frame < 10; frame += 1) {
+    await look()
+    await clock.advance(40)
+  }
+
+  expect(swapsOutOfView).toEqual(Array(8).fill(true))
+  await ui.unmount()
+})
+
+test('skips frames of a GIF faster than 25 a second, to keep its speed', async ($, on) => {
+  const { ui, clock, look, swapsOutOfView } = await drawSentGif($, on, 'toolu_gif_fast', [
+    ...Array.from({ length: 10 }, () => ({ png: PNG_600_BY_40, delay: 2 })),
+    ...Array.from({ length: 10 }, () => ({ png: PNG_1200_BY_80, delay: 2 })),
+  ])
+
+  const inView: string[] = []
+  for (let frame = 0; frame < 10; frame += 1) {
+    inView.push((await look()) === PNG_600_BY_40 ? 'first half' : 'second half')
+    await clock.advance(40)
+  }
+
+  expect(inView).toEqual([...Array(5).fill('first half'), ...Array(5).fill('second half')])
+  expect(swapsOutOfView.length).toBeLessThanOrEqual(11)
+  await ui.unmount()
+})
+
+test('plays a GIF from its start each time it comes back on screen', async ($, on) => {
+  const { ui, clock, look, scroll } = await drawSentGif($, on, 'toolu_gif_away', [
+    { png: PNG_600_BY_40, delay: 20 },
+    { png: PNG_1200_BY_80, delay: 500 },
+  ])
+  await look()
+  await clock.advance(200)
+  expect(await look()).toBe(PNG_1200_BY_80)
+
+  await scroll(false)
+  expect(await look()).toBe(PNG_600_BY_40)
+  expect(await ui.find({ type: 'Client' })).toBeUndefined()
+
+  await scroll(true)
+  expect(await look()).toBe(PNG_600_BY_40)
+  await clock.advance(200)
+  expect(await look()).toBe(PNG_1200_BY_80)
+  await ui.unmount()
 })
