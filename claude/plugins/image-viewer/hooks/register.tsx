@@ -59,15 +59,24 @@ const GIF_IMAGES = 3
 const MIN_GIF_FRAME_MS = 40
 const GIF_SIGNATURE = 'GIF8'
 
-// A GIF's delays are in hundredths of a second, and browsers play one under two
-// of them at ten frames a second.
-const MIN_GIF_DELAY = 2
-const DELAY_FOR_A_SHORTER_ONE = 10
+// Browsers play a GIF's frame with a delay under this at ten frames a second.
+const MIN_GIF_DELAY_MS = 20
+const MS_FOR_A_SHORTER_DELAY = 100
+
+// A GIF is split a run of frames at a time. Each run is decoded from the GIF's
+// start, since a frame may hold only what changed from the one before, so short
+// runs decode the same frames over and over; a run's pixels lie uncompressed in
+// /tmp until it is split, so long ones take room there.
+const GIF_FRAMES_PER_RUN = 24
+const GIF_RUNS_AT_ONCE = 4
 
 // The pictures each call's result carries, once found, so that a redraw reads
 // no file again, and those fitted to a drawing's budget. Each cache lets go of
 // the pictures drawn longest ago once the base64 it holds passes this.
 const MAX_CACHED_BASE64_LENGTH = 16 * 1024 * 1024
+
+// A frame of a GIF, by its place in it, and how long it shows.
+type GifFrame = { index: number; ms: number }
 
 type PngSize = { pixelWidth: number; pixelHeight: number }
 
@@ -114,11 +123,22 @@ const fittedByDrawing = new PictureCache()
 
 // How far a play has got: the frame in view, counted on through every play, the
 // Image that holds it, and when it came into view, in milliseconds from the start.
-type GifPlay = { startedAt: number; frame: number; shownAt: number; image: number; step: number }
+type GifPlay = {
+  frames: GifFrame[]
+  startedAt: number
+  frame: number
+  shownAt: number
+  image: number
+  step: number
+}
 
 type DrawnGif = { gif: Gif; rows: number; maxBytes: number; play?: GifPlay }
 
 const drawnGifs = new Map<string, DrawnGif>()
+
+// The GIFs being split, by path: one scrolled away and back meanwhile waits for
+// the split under way, as a second would write over its files.
+const gifSplits = new Map<string, Promise<GifFrame[]>>()
 
 type Call = { id: string; tool: string; input: unknown; output: unknown }
 
@@ -530,7 +550,9 @@ async function copyFitted($: EngineInterface, from: string, to: string, maxBytes
   // A file that is no PNG has no size to go by until it is one, so it is first
   // made at the largest a drawing takes. That pass mostly measures, so it takes
   // the fastest compression; where what it makes already fits, it is kept as it is.
-  let size = known ? sizeWithin(known, maxBytes) : `${MAX_IMAGE_SIDE_PIXELS}x${MAX_IMAGE_SIDE_PIXELS}>`
+  let size = known
+    ? sizeWithin(known, maxBytes)
+    : { pixelWidth: MAX_IMAGE_SIDE_PIXELS, pixelHeight: MAX_IMAGE_SIDE_PIXELS }
   let compression = known ? SMALLEST_PNG_COMPRESSION : FASTEST_PNG_COMPRESSION
   try {
     for (let attempt = 0; attempt < SHRINK_ATTEMPTS; attempt += 1) {
@@ -566,19 +588,34 @@ function sizeWithin({ bytes, pixelWidth, pixelHeight }: PngSize & { bytes: numbe
     MAX_IMAGE_SIDE_PIXELS / Math.max(pixelWidth, pixelHeight),
   )
 
-  return `${Math.max(1, Math.floor(pixelWidth * scale))}x${Math.max(1, Math.floor(pixelHeight * scale))}>`
+  return {
+    pixelWidth: Math.max(1, Math.floor(pixelWidth * scale)),
+    pixelHeight: Math.max(1, Math.floor(pixelHeight * scale)),
+  }
 }
 
-async function convertToPng($: EngineInterface, from: string, to: string, size: string, compression: number) {
-  const { exitCode, stderr } = await $.process.run([
+async function convertToPng(
+  $: EngineInterface,
+  from: string,
+  to: string,
+  { pixelWidth, pixelHeight }: PngSize,
+  compression: number,
+) {
+  await runVips($, [
     'vipsthumbnail',
     from,
     '--size',
-    size,
+    `${pixelWidth}x${pixelHeight}>`,
     '-o',
     `${to}[compression=${compression}]`,
   ])
-  if (exitCode !== 0) throw new Error(stderr.trim() || `vipsthumbnail exited with ${exitCode}`)
+}
+
+async function runVips($: EngineInterface, argv: string[]) {
+  const { exitCode, stdout, stderr } = await $.process.run(argv)
+  if (exitCode !== 0) throw new Error(stderr.trim() || `${argv[0]} exited with ${exitCode}`)
+
+  return stdout
 }
 
 async function readPicture($: EngineInterface, path: string, caption?: string): Promise<Picture> {
@@ -630,8 +667,11 @@ function gifSliderProps(
     return undefined
   }
 
-  const play = drawnGifs.get(id)?.play
-  drawnGifs.set(id, { gif: { ...picture, gifPath }, rows, maxBytes, play })
+  // The same one for as long as it stays on screen, since a step under way holds
+  // on to it.
+  const drawn: DrawnGif = Object.assign(drawnGifs.get(id) ?? {}, { gif: { ...picture, gifPath }, rows, maxBytes })
+  drawnGifs.set(id, drawn)
+  const { play } = drawn
 
   return { offset: (play?.image ?? 0) * rows, step: play?.step ?? 0 }
 }
@@ -644,23 +684,30 @@ async function nextGifStep(
   gifPath: string,
   isFirst: boolean,
 ): Promise<GifSliderProps | undefined> {
-  const drawn = drawnGifs.get(drawnGifId(requestId, gifPath))
+  const id = drawnGifId(requestId, gifPath)
+  const drawn = drawnGifs.get(id)
   if (!drawn) return undefined
 
-  const delays = await gifFrameDelays($, drawn.gif, drawn.maxBytes)
   if (isFirst) {
-    drawn.play = { startedAt: await $.clock.now(), frame: 0, shownAt: 0, image: 0, step: 0 }
+    const frames = await playableGifFrames($, drawn.gif, drawn.maxBytes)
+    drawn.play = { frames, startedAt: await $.clock.now(), frame: 0, shownAt: 0, image: 0, step: 0 }
   }
   const { play } = drawn
-  const frameEnds = gifFrameEnds(delays)
+  if (!play) return undefined
+
+  const { frames } = play
+  const frameEnds = gifFrameEnds(frames)
   const lastFrame = frameEnds.length - 1
-  if (!play || delays.length < 2 || play.frame >= lastFrame) return undefined
+  if (frames.length < 2 || play.frame >= lastFrame) return undefined
 
   const earliest = Math.max((await $.clock.now()) - play.startedAt, play.shownAt + MIN_GIF_FRAME_MS)
   const frameThen = frameEnds.findIndex(end => end > earliest)
   const frame = frameThen === -1 ? lastFrame : Math.max(play.frame + 1, frameThen)
-  const { base64 } = await $.fs.read(gifFramePath(gifPath, frame % delays.length), { as: 'bytes' })
+  const { base64 } = await $.fs.read(gifFramePath(gifPath, frames[frame % frames.length]!.index), { as: 'bytes' })
   if (decodedByteLength(base64) > drawn.maxBytes) return undefined
+
+  // It left the screen meanwhile: if it is back, another play has its Images.
+  if (drawnGifs.get(id) !== drawn) return undefined
 
   const image = (play.image + 1) % GIF_IMAGES
   const { deny } = await $.ui.blit({ requestId, key: gifImageKey(gifPath, image), source: { png: base64 } })
@@ -678,12 +725,12 @@ function drawnGifId(requestId: string, gifPath: string) {
 }
 
 // When each frame of every play ends, in milliseconds from the first's start.
-function gifFrameEnds(delays: number[]) {
+function gifFrameEnds(frames: GifFrame[]) {
   let end = 0
 
-  return Array.from({ length: GIF_PLAYS }, () => delays)
+  return Array.from({ length: GIF_PLAYS }, () => frames)
     .flat()
-    .map(delay => (end += delay))
+    .map(({ ms }) => (end += ms))
 }
 
 function gifImageKey(gifPath: string, index: number) {
@@ -701,57 +748,137 @@ function shareOfGifImage(pictures: Picture[]) {
   return Math.floor((MAX_PNG_BYTES_PER_DRAWING - stillBytes) / Math.max(1, gifCount * GIF_IMAGES))
 }
 
-// How long each frame shows, in milliseconds, its frames made PNGs of at most
-// `maxBytes` the first time. The delays are written last, so finding them finds
-// every frame.
-async function gifFrameDelays($: EngineInterface, { gifPath, pixelWidth, pixelHeight }: Gif, maxBytes: number) {
-  const delaysPath = `${gifPath}.json`
-  if (await $.fs.exists(delaysPath)) return JSON.parse(await $.fs.read(delaysPath)) as number[]
+// A GIF's frames, made PNGs of at most `maxBytes` the first time.
+async function playableGifFrames($: EngineInterface, { gifPath, pixelWidth, pixelHeight }: Gif, maxBytes: number) {
+  const listPath = gifFrameListPath(gifPath)
+  if (await $.fs.exists(listPath)) return JSON.parse(await $.fs.read(listPath)) as GifFrame[]
 
-  let size = `${pixelWidth}x${pixelHeight}`
+  const underWay = gifSplits.get(gifPath)
+  if (underWay) return underWay
+
+  const split = splitToFit($, gifPath, { pixelWidth, pixelHeight }, maxBytes).finally(() => gifSplits.delete(gifPath))
+  gifSplits.set(gifPath, split)
+
+  return split
+}
+
+async function splitToFit($: EngineInterface, gifPath: string, largestSize: PngSize, maxBytes: number) {
+  const split = await framesInGif($, gifPath)
+  let size = largestSize
   for (let attempt = 0; attempt < SHRINK_ATTEMPTS; attempt += 1) {
-    const delays = await splitGif($, gifPath, size)
-    const framePaths = delays.map((_, index) => gifFramePath(gifPath, index))
-    const largest = (await Promise.all(framePaths.map(async path => ({ path, bytes: (await $.fs.stat(path)).size })))).reduce(
-      (one, other) => (other.bytes > one.bytes ? other : one),
+    await splitGif($, gifPath, split.length, size)
+    const byteLengths = await Promise.all(
+      split.map(async ({ index }) => (await $.fs.stat(gifFramePath(gifPath, index))).size),
     )
-    if (largest.bytes <= maxBytes) {
-      await $.fs.write(delaysPath, JSON.stringify(delays))
+    const largest = Math.max(...byteLengths)
+    if (largest <= maxBytes) {
+      const frames = await withoutRepeats($, gifPath, split, byteLengths)
+      // Written last, so finding it finds every frame.
+      await $.fs.write(gifFrameListPath(gifPath), JSON.stringify(frames))
 
-      return delays
+      return frames
     }
 
-    const made = await pngSizeOfFile($, largest.path)
-    if (!made) break
-    size = sizeWithin({ ...made, bytes: largest.bytes }, maxBytes)
+    size = sizeWithin({ ...size, bytes: largest }, maxBytes)
   }
 
   throw new Error(`a frame is still over ${maxBytes} bytes after shrinking`)
 }
 
-async function splitGif($: EngineInterface, gifPath: string, size: string) {
-  const { exitCode, stdout, stderr } = await $.process.run([
-    'convert',
-    gifPath,
-    '-coalesce',
-    '-resize',
-    size,
-    '-write',
-    gifFramePath(gifPath, '%d'),
-    '-format',
-    '%T ',
-    'info:',
-  ])
-  if (exitCode !== 0) throw new Error(stderr.trim() || `convert exited with ${exitCode}`)
+async function framesInGif($: EngineInterface, gifPath: string): Promise<GifFrame[]> {
+  const delays = await runVips($, ['vipsheader', '-f', 'delay', gifPath])
 
-  return stdout
+  return delays
     .trim()
     .split(' ')
     .map(Number)
-    .map(delay => (delay < MIN_GIF_DELAY ? DELAY_FOR_A_SHORTER_ONE : delay) * 10)
+    .map((ms, index) => ({ index, ms: ms < MIN_GIF_DELAY_MS ? MS_FOR_A_SHORTER_DELAY : ms }))
 }
 
-function gifFramePath(gifPath: string, index: number | '%d') {
+// Every frame whole and at `size`, a PNG each.
+async function splitGif($: EngineInterface, gifPath: string, frameCount: number, size: PngSize) {
+  const firstsOfRuns = Array.from(
+    { length: Math.ceil(frameCount / GIF_FRAMES_PER_RUN) },
+    (_, run) => run * GIF_FRAMES_PER_RUN,
+  )
+  const splitRunsInTurn = async () => {
+    for (let first = firstsOfRuns.shift(); first !== undefined; first = firstsOfRuns.shift()) {
+      await splitGifRun($, gifPath, first, Math.min(GIF_FRAMES_PER_RUN, frameCount - first), size)
+    }
+  }
+
+  await Promise.all(Array.from({ length: GIF_RUNS_AT_ONCE }, splitRunsInTurn))
+}
+
+async function splitGifRun(
+  $: EngineInterface,
+  gifPath: string,
+  first: number,
+  length: number,
+  { pixelWidth, pixelHeight }: PngSize,
+) {
+  // The run's frames, one under another.
+  const columnPath = `${gifPath}-from-${first}.v`
+  try {
+    await runVips($, [
+      'vipsthumbnail',
+      `${gifPath}[page=${first},n=${length}]`,
+      '--size',
+      `${pixelWidth}x${pixelHeight}!`,
+      '-o',
+      columnPath,
+    ])
+    for (let place = 0; place < length; place += 1) {
+      await runVips($, [
+        'vips',
+        'crop',
+        columnPath,
+        `${gifFramePath(gifPath, first + place)}[strip]`,
+        '0',
+        `${place * pixelHeight}`,
+        `${pixelWidth}`,
+        `${pixelHeight}`,
+      ])
+    }
+  } finally {
+    await $.fs.remove(columnPath).catch(() => undefined)
+  }
+}
+
+// A frame the same as the one before it only keeps that one in view longer, so
+// its time goes to that one. Frames that look the same make the same PNG.
+async function withoutRepeats($: EngineInterface, gifPath: string, split: GifFrame[], byteLengths: number[]) {
+  const frames: GifFrame[] = []
+  for (const { index, ms } of split) {
+    const last = frames.at(-1)
+    if (
+      last &&
+      byteLengths[last.index] === byteLengths[index] &&
+      (await haveSameBytes($, gifFramePath(gifPath, last.index), gifFramePath(gifPath, index)))
+    ) {
+      last.ms += ms
+      await $.fs.remove(gifFramePath(gifPath, index))
+    } else {
+      frames.push({ index, ms })
+    }
+  }
+
+  return frames
+}
+
+async function haveSameBytes($: EngineInterface, onePath: string, otherPath: string) {
+  const [one, other] = await Promise.all(
+    [onePath, otherPath].map(path => $.fs.read(path, { as: 'bytes' })),
+  )
+
+  return one!.base64 === other!.base64
+}
+
+function gifFrameListPath(gifPath: string) {
+  return `${gifPath}-frames.json`
+}
+
+function gifFramePath(gifPath: string, index: number) {
   return `${gifPath}-${index}.png`
 }
 

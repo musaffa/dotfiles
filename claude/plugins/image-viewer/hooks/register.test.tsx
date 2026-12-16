@@ -577,6 +577,7 @@ async function drawSentGif(
   on: Parameters<TestBody>[1],
   toolUseId: string,
   frames: { png: string; delay: number }[],
+  { splitReady = Promise.resolve() } = {},
 ) {
   const clock = mock.clock(on)
   const files = new Map([['/shots/film.gif', btoa('GIF89a')]])
@@ -597,17 +598,30 @@ async function drawSentGif(
 
     return { value: e.as === 'bytes' ? { base64: held } : held }
   })
-  on('process.run', (_, e) => {
-    const isSplit = e.argv[0] === 'convert'
-    if (isSplit) {
-      const framePaths = e.argv[e.argv.indexOf('-write') + 1] ?? ''
-      frames.forEach(({ png }, index) => files.set(framePaths.replace('%d', String(index)), png))
-    } else {
-      files.set((e.argv[e.argv.indexOf('-o') + 1] ?? '').replace(/\[.*\]$/, ''), frames[0]!.png)
+  // A run's column of frames is kept as the place of its first, for each frame cut
+  // from it to be found by.
+  const runsSplit: string[] = []
+  on('process.run', async (_, e) => {
+    const [program] = e.argv
+    if (program === 'vips') {
+      const [, , column = '', cut = '', , top, , height] = e.argv
+      files.set(cut.replace(/\[.*\]$/, ''), frames[Number(files.get(column)) + Number(top) / Number(height)]!.png)
+    } else if (program === 'vipsthumbnail') {
+      const first = /\[page=(\d+),/.exec(e.argv[1] ?? '')?.[1]
+      if (first) {
+        runsSplit.push(first)
+        await splitReady
+      }
+      files.set((e.argv[e.argv.indexOf('-o') + 1] ?? '').replace(/\[.*\]$/, ''), first ?? frames[0]!.png)
     }
-    const stdout = isSplit ? frames.map(({ delay }) => `${delay} `).join('') : ''
+    const stdout = program === 'vipsheader' ? frames.map(({ delay }) => `${delay * 10} `).join('') : ''
 
     return { value: { exitCode: 0, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+  })
+  on('fs.remove', (_, e) => {
+    files.delete(e.path)
+
+    return { value: undefined }
   })
   on('tool.call', { tool: 'SendUserFile' }, () => ({ result: sentFiles(['/shots/film.gif']) }))
 
@@ -640,7 +654,7 @@ async function drawSentGif(
     await ui.redraw({ ...props, onScreen: isOnScreen ? { first: 0, last: 2, of: 3 } : null })
   }
 
-  return { ui, clock, look, scroll, swapsOutOfView }
+  return { ui, clock, look, scroll, swapsOutOfView, runsSplit }
 }
 
 test('plays a GIF three times at its own speed, then rests on its last frame', async ($, on) => {
@@ -673,6 +687,42 @@ test("loads each of a GIF's frames out of view", async ($, on) => {
   }
 
   expect(swapsOutOfView).toEqual(Array(8).fill(true))
+  await ui.unmount()
+})
+
+test('keeps a frame in view through those that repeat it, loading none of them', async ($, on) => {
+  // Another picture of as many bytes.
+  const recoloured = PNG_600_BY_40.replace('UzZpk7', 'UzZpk8')
+  const { ui, clock, look, swapsOutOfView } = await drawSentGif($, on, 'toolu_gif_still', [
+    { png: PNG_600_BY_40, delay: 4 },
+    { png: PNG_600_BY_40, delay: 4 },
+    { png: recoloured, delay: 4 },
+  ])
+
+  const inView: string[] = []
+  for (let frame = 0; frame < 9; frame += 1) {
+    inView.push((await look()) === PNG_600_BY_40 ? 'still' : 'moved')
+    await clock.advance(40)
+  }
+
+  const play = ['still', 'still', 'moved']
+  expect(inView).toEqual([...play, ...play, ...play])
+  expect(swapsOutOfView).toHaveLength(5)
+  await ui.unmount()
+})
+
+test('plays the frames of a GIF too long to split in one run in their order', async ($, on) => {
+  const { ui, clock, look } = await drawSentGif($, on, 'toolu_gif_long', [
+    ...Array.from({ length: 24 }, () => ({ png: PNG_600_BY_40, delay: 4 })),
+    { png: PNG_1200_BY_80, delay: 4 },
+    { png: PNG_3000_BY_100, delay: 4 },
+  ])
+  await look()
+
+  await clock.advance(24 * 40)
+  expect(await look()).toBe(PNG_1200_BY_80)
+  await clock.advance(40)
+  expect(await look()).toBe(PNG_3000_BY_100)
   await ui.unmount()
 })
 
@@ -710,5 +760,60 @@ test('plays a GIF from its start each time it comes back on screen', async ($, o
   expect(await look()).toBe(PNG_600_BY_40)
   await clock.advance(200)
   expect(await look()).toBe(PNG_1200_BY_80)
+  await ui.unmount()
+})
+
+test('splits and plays a GIF once that leaves the screen and comes back before it is split', async ($, on) => {
+  let finishSplit = () => {}
+  const splitReady = new Promise<void>(resolve => (finishSplit = resolve))
+  const { ui, clock, look, scroll, runsSplit, swapsOutOfView } = await drawSentGif(
+    $,
+    on,
+    'toolu_gif_split_once',
+    [
+      { png: PNG_600_BY_40, delay: 4 },
+      { png: PNG_1200_BY_80, delay: 4 },
+    ],
+    { splitReady },
+  )
+  await clock.settle()
+
+  await scroll(false)
+  await scroll(true)
+  await clock.settle()
+  finishSplit()
+  await look()
+  await clock.advance(40)
+
+  expect(await look()).toBe(PNG_1200_BY_80)
+  expect(runsSplit).toEqual(['0'])
+  expect(swapsOutOfView).toEqual([true, true])
+  await ui.unmount()
+})
+
+test('plays a GIF whose row is drawn again before it is split', async ($, on) => {
+  let finishSplit = () => {}
+  const splitReady = new Promise<void>(resolve => (finishSplit = resolve))
+  const { ui, clock, look, scroll } = await drawSentGif(
+    $,
+    on,
+    'toolu_gif_drawn_again',
+    [
+      { png: PNG_600_BY_40, delay: 4 },
+      { png: PNG_1200_BY_80, delay: 4 },
+      { png: PNG_3000_BY_100, delay: 4 },
+    ],
+    { splitReady },
+  )
+  await clock.settle()
+
+  await scroll(true)
+  finishSplit()
+  await look()
+  await clock.advance(40)
+  await look()
+  await clock.advance(40)
+
+  expect(await look()).toBe(PNG_3000_BY_100)
   await ui.unmount()
 })
