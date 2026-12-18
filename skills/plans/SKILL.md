@@ -36,5 +36,8 @@ showed, so its number still points at it.
 commit the phase when it is finished, unless they hold it.
 
 **Before building the first phase, ask once**: whether to commit each phase
-as it is finished, whether to compact after each, and whether to go on to the
-next phase alone or wait. The answers go in How to work through it.
+as it is finished, and whether to go on to the next phase alone or wait. The
+answers go in How to work through it.
+
+**Compact after each phase**, once it is committed. An agent that cannot
+compact stops and asks the caller to.
