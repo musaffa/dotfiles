@@ -43,9 +43,9 @@ too.
 
 <!-- Added once asked, before the first phase is built. -->
 
-- **Once a phase is built**, it is {committed | left for the caller}, {the
-  session stops for `/compact` | no compact follows}, and {the caller is asked
-  before the next | the next is begun alone} ({YYYY-MM-DD}).
+- **Once a phase is built**, it is {committed | left for the caller}, the
+  session stops for `/compact`, and {the caller is asked before the next | the
+  next is begun alone} ({YYYY-MM-DD}).
 - **Load the skill a step touches before writing it**: `design-principles`
   for a refactor, `testing` for a test, `comments` for a comment, `project-docs`
   for a doc line, `naming` for a name, and {the project's scaffolding skill} for
@@ -117,8 +117,7 @@ which lines were rewritten for it.}
 
 ## Phases
 
-Each phase leaves {the app | both apps} working. **A phase is committed once
-it is built**, unless the caller holds it.
+Each phase leaves {the app | both apps} working.
 
 Each rule is asserted where it lives. A phase's **Tests** name the rule, the
 file asserting it, and the run the phase ends with. Its **Docs** are the doc
