@@ -1,6 +1,6 @@
 ---
 name: project-docs
-description: Use when adding to or changing a project's docs — docs/ or the README — or when a plan lists a doc change. The default is no new line. Read it while writing the line, not when planning.
+description: Use when adding to or changing a project's docs — docs/ or the README — or when a plan lists a doc change. The default is no new line. Read it before planning or writing the line.
 ---
 
 # Project docs
