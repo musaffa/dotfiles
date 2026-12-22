@@ -48,8 +48,9 @@ too.
   next is begun alone} ({YYYY-MM-DD}).
 - **Load the skill a step touches before writing it**: `design-principles`
   for a refactor, `testing` for a test, `comments` for a comment, `project-docs`
-  for a doc line, `naming` for a name, and {the project's scaffolding skill} for
-  a generator or schema change.
+  for a doc line, `naming` for a name, `error-messages` for an error someone
+  reads, `visual-design` for how a page looks, and {the project's scaffolding
+  skill} for a generator or schema change.
 - **A pattern change changes `_templates/` in the same phase**, and a move
   takes its tests along.
 - **Ask before deleting code that was unused before the change**, even where
