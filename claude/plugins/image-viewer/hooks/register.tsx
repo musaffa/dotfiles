@@ -159,9 +159,10 @@ export const register: Register = on => {
         'GIF, which plays. Images are drawn a pixel to about a pixel, so take every ' +
         'screenshot, whether you show it, send it or Read it, at a device scale factor of 1, ' +
         'and do not line up so many in a row that the combined image is scaled down to fit the ' +
-        'terminal: start another row. To check something yourself, measure it instead of taking ' +
-        'a screenshot where you can; otherwise crop the screenshot to that part, and say it is ' +
-        'only your check.',
+        'terminal: start another row. A page wider than the terminal that the user should see ' +
+        'goes alone and whole, never cropped. To check something yourself, measure it instead of ' +
+        'taking a screenshot where you can; otherwise crop the screenshot to that part, and say ' +
+        'it is only your check.',
       inputSchema: {
         type: 'object',
         properties: {
