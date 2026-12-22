@@ -27,6 +27,13 @@ A limit, a list or a word lives in one place, and everything else reads it
 there. Where another project has to keep a copy, a test holds the copy to its
 home; where none can, the copy names the file it follows.
 
+## A vendor is reached through one adapter
+
+Code that talks to a platform or an outside service — a host's API, a mail
+sender, a storage bucket — does it in one small module, and the rest of the
+codebase calls that module in its own terms. Leaving the vendor then means
+replacing that module, and a design that adds a vendor says so.
+
 ## Fewer lines is not a reason
 
 Line count is paid once by whoever writes it and never by anyone reading;
