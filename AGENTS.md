@@ -35,10 +35,9 @@ back on its own defaults.
 **Share the plan before making the change.** A refactor moves code that already
 works, so the caller is the one who decides whether the new shape is worth
 having. Say what you intend to change, which files it touches, and what you are
-deliberately leaving alone — then wait. This holds however small or obvious the
-change looks: a refactor already applied is harder to argue with than one still
-being proposed. Renaming, moving, extracting, and collapsing all count, and so
-does a cleanup noticed on the way to something else.
+deliberately leaving alone — then wait. Wait where it crosses files or renames
+something other files use. A smaller one, inside one file, goes ahead and is
+reported afterwards.
 
 Look for the alternatives before settling on one — the first shape that works
 is rarely the best one available. Where more than one would do, the plan names
