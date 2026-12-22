@@ -20,9 +20,19 @@ cites.
 **The opening tells no history.** Progress is the Status table's, and what
 changed on the way sits under the decision or the phase it changed.
 
+**A fully built plan is a record**: a later change leaves its lines alone, even
+where they name what it replaced.
+
+**A project shown as an example is not in the plan's scope**: it sets the scale
+and the cases the design has to hold.
+
 **A decision keeps its number**: one reopened is amended where it stands, with
 the date, and a new one takes the next. Once one is chosen, every line that
 follows from it is rewritten.
+
+**Writing or changing a plan asks nothing**: an open choice, and every
+alternative found, goes in its Decisions as scored options, asked when the
+phase it governs is built.
 
 **A phase is whole**: what it touches, its tests, its doc lines and its check
 sit under it, so whoever builds it reads all of the plan but the other phases.
@@ -38,6 +48,10 @@ commit the phase when it is finished, unless they hold it.
 **Before building the first phase, ask once**: whether to commit each phase
 as it is finished, and whether to go on to the next phase alone or wait. The
 answers go in How to work through it.
+
+**An item needing the caller's decision while they are away is skipped**: leave
+its change out whole, report it under the phase, and go on with what does not
+depend on it.
 
 **Compact after each phase**, once it is committed. An agent that cannot
 compact stops and asks the caller to.
