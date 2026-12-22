@@ -43,8 +43,8 @@ too.
 
 <!-- Added once asked, before the first phase is built. -->
 
-- **Once a phase is built**, it is {committed | left for the caller}, the
-  session stops for `/compact`, and {the caller is asked before the next | the
+- **Once a phase is built**, it is {committed | left for the caller}, and {the
+  session stops for `/compact` and the caller is asked before the next | the
   next is begun alone} ({YYYY-MM-DD}).
 - **Load the skill a step touches before writing it**: `design-principles`
   for a refactor, `testing` for a test, `comments` for a comment, `project-docs`

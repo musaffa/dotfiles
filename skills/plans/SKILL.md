@@ -53,5 +53,6 @@ answers go in How to work through it.
 its change out whole, report it under the phase, and go on with what does not
 depend on it.
 
-**Compact after each phase**, once it is committed. An agent that cannot
-compact stops and asks the caller to.
+**Compact between phases.** Where the caller chose to be asked before the next
+phase, stop and ask them to compact. Where the next is begun alone, go on and
+leave it to automatic compaction.
