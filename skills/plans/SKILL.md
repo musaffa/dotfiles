@@ -53,6 +53,10 @@ answers go in How to work through it.
 its change out whole, report it under the phase, and go on with what does not
 depend on it.
 
+**Name the phase when starting it, or asking to**: its number, its title, and
+a very short brief of what it delivers. The caller should not have to open the
+plan to know what comes next.
+
 **Compact between phases.** Where the caller chose to be asked before the next
 phase, stop and ask them to compact. Where the next is begun alone, go on and
 leave it to automatic compaction.
