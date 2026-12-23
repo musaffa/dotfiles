@@ -53,9 +53,10 @@ answers go in How to work through it.
 its change out whole, report it under the phase, and go on with what does not
 depend on it.
 
-**Name the phase when starting it, or asking to**: its number, its title, and
-a very short brief of what it delivers. The caller should not have to open the
-plan to know what comes next.
+**Name the phase when starting it, or asking to**: how many of the plan's
+phases are built out of its total, as "6 of 19 phases built", then its number,
+its title, and a very short brief of what it delivers. The count is read off
+the Status table, leaving out a phase not taken.
 
 **Compact between phases.** Where the caller chose to be asked before the next
 phase, stop and ask them to compact. Where the next is begun alone, go on and
