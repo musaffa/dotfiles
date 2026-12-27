@@ -52,9 +52,10 @@ CELL = 21               # steps in a terminal cell, which is 0.6 em wide
 USUAL = 25              # which of the RATIOS most lines get
 RATIOS = [1.07 * 1.018**(i - USUAL) for i in range(46)]     # letter widths, against Noto's
 LEND = 3                # steps a line may reach into the space on either side
+TAKE = -7, 12           # steps a gap may grow by, at least and at most
 
 # How far the counts go, with room for a line as wide as a 22 inch monitor.
-CELLS = range(241)
+CELL_SUMS = range(241)
 GAPS = range(1, 46)
 USUAL_SUMS = range(-400, 401)       # steps by which letters at the usual width fall short
 SHIFTS = range(-180, 181)           # and letters at the chosen width
@@ -68,12 +69,12 @@ subst = gsub.LookupList.Lookup
 
 # ---- What each glyph is
 
-# Punctuation comes from the main font. It is here so that it does not split a line.
+# Punctuation is here so that it does not split a line. Outside Bangla text it keeps the main font's shape.
 punctuation = {cmap[ord(c)]: main_cmap[ord(c)] for c in ",.:;()'\"‘’“”–—"}
 CIRCLE = "uni25CC"      # the shaper puts it under a sign that a line break cut off
 GAP = "gap"             # a space between two words
 HOLD = "H"              # an invisible mark for a cell whose glyph is drawn elsewhere
-natural.update({g: CELL * STEP for g in punctuation} | {CIRCLE: STEP, GAP: 330})
+natural |= {CIRCLE: STEP, GAP: 330}
 
 bangla = [g for g in order if g.endswith("beng") and not g.endswith(".beng") or g.startswith(("uni098", "uni099", "uni09E", "uni09F"))]
 marks = [g for g in bangla if not natural[g]] + [HOLD]
@@ -114,8 +115,7 @@ counted = letters + [g for g in marks if cells.get(g)]
 steps = lambda width: max(1, round(width / STEP))
 at = lambda g, k: f"{g}.k{k}"            # a letter at one of the RATIOS
 sizes = lambda g: [at(g, k) for k in range(len(RATIOS))]
-width = {g: 0 for g in marks} | {g: steps(natural[g]) for g in letters}
-width |= {at(g, k): steps(natural[g] * r) for g in letters for k, r in enumerate(RATIOS)}
+width = {at(g, k): steps(natural[g] * r) for g in letters for k, r in enumerate(RATIOS)}
 
 
 def outline(ttf, g):
@@ -139,10 +139,7 @@ HEAD = min(stem), max(stem)     # bottom and top of the headline
 glyphs = {}
 for g in order:
     pen = TTGlyphPen(None)
-    if g in punctuation:
-        scale = EM / main["head"].unitsPerEm
-        outline(main, punctuation[g]).replay(TransformPen(pen, (scale, 0, 0, scale, 0, 0)))
-    elif g != CIRCLE:
+    if g != CIRCLE:
         shape = outline(font, g)
         shape.replay(pen)
         points = [x for _, args in shape.value for x, y in args if g in letters and HEAD[0] - 8 <= y <= HEAD[1] + 8]
@@ -150,20 +147,21 @@ for g in order:
             bar(pen, 0)
         if points and max(points) >= natural[g] - 12:
             bar(pen, natural[g])
-    glyphs[g] = pen.glyph(), CELL * STEP if g == "space" else natural[g]
+    glyphs[g] = pen.glyph(), natural[g]
 blank = TTGlyphPen(None).glyph()
-glyphs |= {GAP: (blank, natural[GAP]), HOLD: (blank, 0)}
-close = [cmap[ord(c)] for c in ",.:;"]       # to the word before
-place = {}      # scale and offset of each letter; it is drawn at the exact ratio, in the middle of its whole steps
+glyphs |= {GAP: (blank, natural[GAP]), HOLD: (blank, 0), "space": (blank, CELL * STEP)}
+drawn = {g: g for g in letters}
+for g, shape in punctuation.items():
+    drawn[g] = f"{g}.bangla"
+    glyphs[drawn[g]] = glyphs[g]
+    pen, scale = TTGlyphPen(None), EM / main["head"].unitsPerEm
+    outline(main, shape).replay(TransformPen(pen, (scale, 0, 0, scale, 0, 0)))
+    glyphs[g] = pen.glyph(), CELL * STEP
 for g in letters:
     for name, ratio in zip(sizes(g), RATIOS):
-        wide = width[name] * STEP
-        if g in punctuation:
-            ratio = 1
-        place[name] = ratio, (wide - natural[g] * ratio) / 2 - 70 * (g in close)
         pen = TTGlyphPen(glyphs)
-        pen.addComponent(g, (place[name][0], 0, 0, 1, round(place[name][1]), 0))
-        glyphs[name] = pen.glyph(), wide
+        pen.addComponent(drawn[g], (ratio, 0, 0, 1, 0, 0))      # the exact ratio, so only the spacing goes in steps
+        glyphs[name] = pen.glyph(), width[name] * STEP
 
 # ---- Markers
 #
@@ -174,11 +172,12 @@ for g in letters:
 
 num = lambda state, i: f"{state}{'m' if i < 0 else ''}{abs(i)}"
 numbers = lambda state, values: [num(state, i) for i in values]
-scaled = {name: cells[g] * CELL - width[name] for g in counted for name in ([g] if g in marks else sizes(g))}
+short = {g: cells[g] * CELL for g in counted if g in marks}         # steps by which a glyph falls short of its cells
+short |= {name: cells[g] * CELL - width[name] for g in letters for name in sizes(g)}
 tracks = {      # running totals: what each letter adds, and the range of the sum
-    "N": ({g: cells[g] for g in counted}, CELLS),
-    "D": ({g: scaled[g if g in marks else at(g, USUAL)] for g in counted}, USUAL_SUMS),
-    "O": (scaled, SHIFTS),
+    "N": ({g: cells[g] for g in counted}, CELL_SUMS),
+    "D": ({g: short[g if g in marks else at(g, USUAL)] for g in counted}, USUAL_SUMS),
+    "O": (short, SHIFTS),
 }
 added = {t: sorted(set(adds.values())) for t, (adds, _) in tracks.items()}
 markers = ["B", "S", "W", *numbers("W", GAPS), *numbers("K", range(len(RATIOS))), *numbers("Z", SHIFTS), *numbers("R", SPARE)]
@@ -194,9 +193,8 @@ for g in names:
     font["glyf"][g], advance = glyphs[g]
     font["glyf"][g].recalcBounds(font["glyf"])
     font["hmtx"][g] = round(advance), getattr(font["glyf"][g], "xMin", 0)
-for t in ("fpgm", "prep", "cvt ", "gasp"):
-    if t in font:
-        del font[t]
+for t in ("fpgm", "prep", "cvt ", "gasp", "DSIG"):      # hints and a signature for the old outlines
+    del font[t]
 classes = {g: 3 for g in [*marks, *markers]} | {name: 1 for g in letters for name in [g, *sizes(g)]}
 gdef.GlyphClassDef.classDefs = {g: c for g, c in gdef.GlyphClassDef.classDefs.items() if c == 3} | classes    # any other glyph splits a line
 
@@ -296,6 +294,7 @@ def from_the_end(mapping, after):
     return s
 
 
+clip = lambda i, limits: max(limits[0], min(limits[-1], i))
 becomes = {}        # number -> one lookup that turns any marker into its state's marker of that number
 
 
@@ -308,11 +307,10 @@ def total(state, i, markers):
 
 def add_up(state):
     sums = tracks[state][1]
-    clip = lambda i: max(sums[0], min(sums[-1], i))
     # Most sums stay near zero, so those come first. That halves the time to shape a line.
     adds, states = numbers(state + "d", added[state]), numbers(state, sums)
     to = {i: total(state, i, adds) for i in sums}
-    rules = {m: {i: to[clip(i + d)] for i in sorted(sums, key=abs)} | {None: to[clip(d)]} for m, d in zip(adds, added[state])}
+    rules = {m: {i: to[clip(i + d, sums)] for i in sorted(sums, key=abs)} | {None: to[d]} for m, d in zip(adds, added[state])}
     by_context(list(by_previous(rules, dict(zip(states, sums)))), adds + states, only_marks=True)
 
 
@@ -368,8 +366,8 @@ add_up("D")
 add_up("N")
 
 
-def choose(n, short):
-    drawn = CELL * n - short
+def choose(n, missing):
+    drawn = CELL * n - missing
     if not n or drawn <= 0:
         return len(RATIOS) - 1
     return min(range(len(RATIOS)), key=lambda k: abs(math.log(RATIOS[k] / RATIOS[USUAL] * drawn / (CELL * n + 2 * LEND))))
@@ -386,30 +384,28 @@ add(8, [from_the_end({g: at(g, k) for g in letters}, [f"K{k}", *(at(g, k) for g 
     numbers("K", range(len(RATIOS))))
 
 # 4. The widths come in steps, so share out what is still missing over the gaps, last to first.
-insert({g: tags(g, "O") for g in scaled}, run=True)
+insert({g: tags(g, "O") for g in short}, run=True)
 add_up("O")
-clip = lambda r: max(SPARE[0], min(SPARE[-1], r))
-by_context([but_last(numbers("O", SHIFTS)), *(when([num("O", i)], [], [], replace({num("O", i): num("R", clip(i + 2 * LEND))})) for i in SHIFTS)],
+by_context([but_last(numbers("O", SHIFTS)), *(when([num("O", i)], [], [], replace({num("O", i): num("R", clip(i + 2 * LEND, SPARE))})) for i in SHIFTS)],
     numbers("O", SHIFTS), only_marks=True)
 rules = []
 for r in sorted(SPARE, key=abs):
     left = [num(f"X{j}_", q) for j in GAPS for q in SPARE if q - round(q / j) == r]
-    rules.append(from_the_end({f"W{j}": num(f"X{j}_", max(-7 * j, min(12 * j, r))) for j in GAPS}, [num("R", r), *left]))
+    rules.append(from_the_end({f"W{j}": num(f"X{j}_", clip(r, [j * t for t in TAKE])) for j in GAPS}, [num("R", r), *left]))
 taken = {num(f"X{j}_", r): r for j in GAPS for r in SPARE}
 add(8, rules, [*taken, *numbers("W", GAPS), *numbers("R", SPARE)], only_marks=True)
 
 # 5. Move each letter from its cell to where it belongs.
 totals = dict(zip(numbers("O", SHIFTS), SHIFTS))
-rules = {"B": {i: total("Z", i + LEND, ["B"]) for i in sorted(SHIFTS, key=abs) if i + LEND in SHIFTS} | {None: total("Z", LEND, ["B"])}}
+rules = {"B": {i: total("Z", clip(i + LEND, SHIFTS), ["B"]) for i in sorted(SHIFTS, key=abs)} | {None: total("Z", LEND, ["B"])}}
 by_context(list(by_previous(rules, totals)), ["B", *totals], only_marks=True)
 rules = {"S": {i: total("Z", -i, ["S"]) for i in sorted(SPARE, key=abs)}}
 by_context(list(by_previous(rules, taken)), ["S", *taken], only_marks=True)
 move = ot.SinglePos()
 move.Format, move.ValueFormat, move.Coverage = 2, 4, coverage(numbers("Z", SHIFTS))
-shift = {num("Z", i): i for i in SHIFTS}
-move.Value = [ValueRecord() for _ in move.Coverage.glyphs]
-for value, z in zip(move.Value, move.Coverage.glyphs):
-    value.XAdvance = -STEP * shift[z]
+move.Value = [ValueRecord() for _ in SHIFTS]
+for value, i in zip(move.Value, SHIFTS):
+    value.XAdvance = -STEP * i
 moves = add(1, [move], run=False, table=gpos.LookupList.Lookup)
 
 # A candrabindu after an aa goes above the letter before both. Noto swaps the two for that.
@@ -426,14 +422,13 @@ for lookup in gpos.LookupList.Lookup:
     subtables = []
     for s in lookup.SubTable:
         bases = s.BaseCoverage.glyphs
-        for names in zip(*([g, *sizes(g)] for g in bases)):
+        for ratio, names in zip([1, *RATIOS], zip(*([g, *sizes(g)] for g in bases))):
             records = {}
             for g, name, record in zip(bases, names, s.BaseArray.BaseRecord):
                 if name in glyphs:
                     records[name] = record = copy.deepcopy(record)
-                    ratio, offset = place.get(name, (1, 0))
                     for anchor in filter(None, record.BaseAnchor):
-                        anchor.XCoordinate = round(anchor.XCoordinate * ratio + offset)
+                        anchor.XCoordinate = round(anchor.XCoordinate * ratio)
             t = copy.copy(s)
             t.BaseCoverage, t.BaseArray = coverage(records), ot.BaseArray()
             t.BaseArray.BaseRecord = [records[g] for g in t.BaseCoverage.glyphs]
