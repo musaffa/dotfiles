@@ -1,0 +1,8 @@
+{
+  "uuid": "ghostty-preedit@local",
+  "name": "Ghostty input popup",
+  "description": "Shows the word being typed with an input method in a popup while Ghostty is focused, because Ghostty draws it without joining the letters.",
+  "shell-version": [
+    "46"
+  ]
+}

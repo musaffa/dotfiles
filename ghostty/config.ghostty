@@ -2,6 +2,13 @@ maximize = true
 
 font-family = JetBrainsMono Nerd Font Mono
 font-size = 11
+# Bangla letters sized to fit the terminal's cells. The font needs the space and
+# punctuation too, to size all the words in a line alike. fonts/build-bangla-grid.py makes it.
+font-codepoint-map = U+0020,U+0022,U+0027-U+0029,U+002C,U+002E,U+003A-U+003B,U+0964-U+09FF,U+2013-U+201D=Bangla Grid
+# One cell per Bangla letter: that font, tmux and Claude Code all count on it.
+grapheme-width-method = legacy
+# Room between lines for the signs above and below Bangla letters.
+adjust-cell-height = 10%
 
 scrollback-limit-lines = 10000
 
