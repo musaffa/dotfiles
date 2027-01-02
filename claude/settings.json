@@ -8,10 +8,7 @@
     "pr": ""
   },
   "permissions": {
-    "defaultMode": "auto",
-    "additionalDirectories": [
-      "~/.dotfiles/workflows"
-    ]
+    "defaultMode": "auto"
   },
   "disableAgentView": true,
   "enableArtifact": false,
