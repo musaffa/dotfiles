@@ -817,3 +817,69 @@ test('plays a GIF whose row is drawn again before it is split', async ($, on) =>
   expect(await look()).toBe(PNG_3000_BY_100)
   await ui.unmount()
 })
+
+// The start of the model's next reply, in a subagent's loop where `agentId` names one.
+async function startReply($: Parameters<TestBody>[0], agentId?: string) {
+  const reply = $.turn.step({ turnId: 'turn', index: 0, model: 'opus', messageCount: 1, ...(agentId && { agentId }) })
+  for await (const _ of reply) {
+    // Only its start matters.
+  }
+}
+
+const QUESTION = {
+  tool: 'AskUserQuestion' as const,
+  questions: [
+    {
+      header: 'Design',
+      question: 'Which version?',
+      multiSelect: false,
+      options: [
+        { label: 'A', description: '' },
+        { label: 'B', description: '' },
+      ],
+    },
+  ],
+}
+
+function stubQuestions(on: Parameters<TestBody>[1]) {
+  on('turn.step', async function* (_, e) {
+    return {
+      turnId: e.turnId,
+      index: e.index,
+      answer: '',
+      toolUses: [],
+      serverToolUses: [],
+      stopReason: 'end_turn',
+      usage: null,
+    }
+  })
+  on('tool.call', { tool: 'AskUserQuestion' }, () => ({ result: { questions: [], answers: { 'Which version?': 'A' } } }))
+}
+
+test('refuses a question window in the reply that showed a picture, and opens it in the next', async ($, on) => {
+  stubQuestions(on)
+  stubDisk(on, PNG_600_BY_40)
+  await startReply($)
+  await $.tool.call({ tool: SHOW_TOOL, images: [{ path: '/shots/a.png' }] })
+
+  expect((await $.tool.call(QUESTION)).deny).toContain('ask the same questions in your next one')
+
+  await startReply($, 'agent_1')
+  expect((await $.tool.call(QUESTION)).deny).toBeDefined()
+
+  await startReply($)
+  expect((await $.tool.call(QUESTION)).deny).toBeUndefined()
+})
+
+test('refuses a question window in the reply that sent a picture, and not after a file that is none', async ($, on) => {
+  stubQuestions(on)
+  stubDisk(on, PNG_600_BY_40)
+  on('tool.call', { tool: 'SendUserFile' }, (_, e) => ({ result: sentFiles(e.files, e.files[0] !== '/report.pdf') }))
+
+  await startReply($)
+  await $.tool.call({ tool: 'SendUserFile', files: ['/report.pdf'], status: 'normal' })
+  expect((await $.tool.call(QUESTION)).deny).toBeUndefined()
+
+  await $.tool.call({ tool: 'SendUserFile', files: ['/shots/a.PNG'], status: 'normal' })
+  expect((await $.tool.call(QUESTION)).deny).toBeDefined()
+})

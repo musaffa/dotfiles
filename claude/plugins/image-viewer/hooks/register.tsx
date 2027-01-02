@@ -3,6 +3,11 @@ import type { EngineInterface, McpContentBlock, Register, RenderInput } from 'cl
 import type { GifSliderProps, GifStepRequest } from './gif-slider'
 
 const SHOW_TOOL = 'mcp__image-viewer__show'
+const IMAGE_FILE = /\.(png|jpe?g|webp|gif|svg)$/i
+const ASKED_TOO_SOON =
+  'The question window was not opened: the pictures this reply showed or sent are drawn only once ' +
+  'it ends, so the user would be asked about pictures they cannot see. End this script or reply, ' +
+  'then ask the same questions in your next one.'
 const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
 // A PNG's signature, then its first chunk's length and type and the width and
 // height that chunk opens with.
@@ -140,6 +145,12 @@ const drawnGifs = new Map<string, DrawnGif>()
 // the split under way, as a second would write over its files.
 const gifSplits = new Map<string, Promise<GifFrame[]>>()
 
+// Whether the model's current reply has shown or sent a picture. Claude Code draws
+// what a script shows only once the script ends, and a question window holds the
+// script open until it is answered, so a window opened in that reply would ask the
+// user about pictures that are not on screen yet.
+let hasUndrawnPictures = false
+
 type Call = { id: string; tool: string; input: unknown; output: unknown }
 
 export const register: Register = on => {
@@ -154,9 +165,10 @@ export const register: Register = on => {
         'terminal, so never call this just to show one again. Never Read an image only for the ' +
         'user to see it: a Read puts it in your context. Call it for an image no tool has ' +
         'returned, and before asking the user to choose between versions of a design: show ' +
-        'every version in one call, each labelled the way your question names it. Takes PNG, ' +
-        'JPEG, WebP, GIF or SVG files; render HTML to a PNG screenshot first, and motion to a ' +
-        'GIF, which plays. Images are drawn a pixel to about a pixel, so take every ' +
+        'every version in one call, each labelled the way your question names it, and ask in your ' +
+        'next reply, once this one has drawn them: a question window in the same reply is ' +
+        'refused. Takes PNG, JPEG, WebP, GIF or SVG files; render HTML to a PNG screenshot ' +
+        'first, and motion to a GIF, which plays. Images are drawn a pixel to about a pixel, so take every ' +
         'screenshot, whether you show it, send it or Read it, at a device scale factor of 1, ' +
         'and do not line up so many in a row that the combined image is scaled down to fit the ' +
         'terminal: start another row. A page wider than the terminal that the user should see ' +
@@ -196,6 +208,21 @@ export const register: Register = on => {
 
     return next(e)
   })
+
+  // A reply is asked for only once the calls of the one before have been drawn.
+  on('turn.step', async function* ($, e, next) {
+    if (e.agentId === undefined) hasUndrawnPictures = false
+
+    return yield* next(e)
+  })
+
+  on('tool.call', { tool: SHOW_TOOL }, ($, e, next) => {
+    if (e.agentId === undefined) hasUndrawnPictures = true
+
+    return next(e)
+  })
+
+  on('tool.call', { tool: 'AskUserQuestion' }, ($, e, next) => (hasUndrawnPictures ? { deny: ASKED_TOO_SOON } : next(e)))
 
   on('tool.run', { tool: SHOW_TOOL }, async ($, e) => {
     const share = shareOfDrawing(e.images.length)
@@ -254,6 +281,8 @@ export const register: Register = on => {
   // several pictures apart: each of several takes its file's name, as one sent
   // without a caption does.
   on('tool.call', { tool: 'SendUserFile' }, async ($, e, next) => {
+    if (e.agentId === undefined && e.files.some(path => IMAGE_FILE.test(path))) hasUndrawnPictures = true
+
     const answer = await next(e)
     const paths = sentImagePathsIn(answer.result)
     if (paths.length === 0) return answer
